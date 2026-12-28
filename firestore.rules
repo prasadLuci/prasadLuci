@@ -1,0 +1,90 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// - /strategies/{strategyId}: Automated trading bots owned by ownerId (string <= 128), written strictly by backend Admin SDK.
+// - /customStrategies/{strategyId}: User-authored custom JS strategies owned by ownerId (string <= 128), written strictly by backend Admin SDK.
+// - /backtests/{backtestId}: Saved historical simulation results owned by ownerId (string <= 128), written strictly by backend Admin SDK.
+// - /trades/{tradeId}: Executed paper and live trade ledger owned by ownerId (string <= 128), written strictly by backend Admin SDK.
+// - /paperAccounts/{accountId}: Simulated margin ledger keyed by ownerId (string <= 128), written strictly by backend Admin SDK.
+// - /riskEvents/{eventId}: Pre-trade risk audit trail owned by ownerId (string <= 128), written strictly by backend Admin SDK.
+// - /apiKeyConfigs/{configId}: AES-256-GCM encrypted Delta Exchange API credentials (server Admin SDK only).
+// - /controlStates/{stateId}: Emergency kill switch, live-arm state, and risk limits (server Admin SDK only).
+// Note: Every Admin SDK write to the 6 client-readable collections must include a string ownerId matching the owning Firebase Auth UID so isDocOwner() list rules remain trap-free.
+//
+// Access Matrix:
+// - /strategies/{strategyId}: get = existing owner; list = owner with query limit 1..100; create/update/delete = server only (false).
+// - /customStrategies/{strategyId}: get = existing owner; list = owner with query limit 1..100; create/update/delete = server only (false).
+// - /backtests/{backtestId}: get = existing owner; list = owner with query limit 1..100; create/update/delete = server only (false).
+// - /trades/{tradeId}: get = existing owner; list = owner with query limit 1..100; create/update/delete = server only (false).
+// - /paperAccounts/{accountId}: get = owner (matching doc ID or null); list = denied (false); create/update/delete = server only (false).
+// - /riskEvents/{eventId}: get = existing owner; list = owner with query limit 1..100; create/update/delete = server only (false).
+// - /apiKeyConfigs/{configId}: read/write = denied for all clients (server Admin SDK only).
+// - /controlStates/{stateId}: read/write = denied for all clients (server Admin SDK only).
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isDocOwner() {
+      return isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    function isBoundedList() {
+      return isDocOwner() && request.query.limit != null && request.query.limit > 0 && request.query.limit <= 100;
+    }
+
+    function isExistingDocOwner() {
+      return isAuthenticated() && resource != null && 'ownerId' in resource.data && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /strategies/{strategyId} {
+      allow get: if isExistingDocOwner();
+      allow list: if isBoundedList();
+      allow create, update, delete: if false;
+    }
+
+    match /customStrategies/{strategyId} {
+      allow get: if isExistingDocOwner();
+      allow list: if isBoundedList();
+      allow create, update, delete: if false;
+    }
+
+    match /backtests/{backtestId} {
+      allow get: if isExistingDocOwner();
+      allow list: if isBoundedList();
+      allow create, update, delete: if false;
+    }
+
+    match /trades/{tradeId} {
+      allow get: if isExistingDocOwner();
+      allow list: if isBoundedList();
+      allow create, update, delete: if false;
+    }
+
+    match /paperAccounts/{accountId} {
+      allow get: if isAuthenticated() && accountId == request.auth.uid && (resource == null || ('ownerId' in resource.data && resource.data.ownerId == request.auth.uid));
+      allow list: if false;
+      allow create, update, delete: if false;
+    }
+
+    match /riskEvents/{eventId} {
+      allow get: if isExistingDocOwner();
+      allow list: if isBoundedList();
+      allow create, update, delete: if false;
+    }
+
+    match /apiKeyConfigs/{configId} {
+      allow read, write: if false;
+    }
+
+    match /controlStates/{stateId} {
+      allow read, write: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

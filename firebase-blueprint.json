@@ -1,0 +1,193 @@
+{
+  "entities": {
+    "Strategy": {
+      "title": "Trading Strategy Bot",
+      "description": "User-configured automated crypto trading strategy targeting Delta Exchange perpetuals.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 80 },
+        "strategyType": { "type": "string", "maxLength": 40, "pattern": "^[a-z_]+$" },
+        "customStrategyId": { "type": "string", "maxLength": 128 },
+        "symbol": { "type": "string", "maxLength": 32, "pattern": "^[A-Z0-9_-]+$" },
+        "env": { "type": "string", "maxLength": 20 },
+        "timeframe": { "type": "string", "maxLength": 8 },
+        "mode": { "type": "string", "maxLength": 10 },
+        "status": { "type": "string", "maxLength": 16 },
+        "orderSize": { "type": "number" },
+        "leverage": { "type": "number" },
+        "direction": { "type": "string", "maxLength": 10 },
+        "params": { "type": "object" },
+        "stats": { "type": "object" },
+        "lastSignal": { "type": "string", "maxLength": 240 },
+        "lastSignalBarTime": { "type": "number" },
+        "lastEvaluatedAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["ownerId", "name", "strategyType", "symbol", "timeframe", "mode", "status", "orderSize", "leverage", "createdAt"]
+    },
+    "Backtest": {
+      "title": "Backtest Result",
+      "description": "Historical strategy simulation metrics, equity curve, and trade summary.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "strategyType": { "type": "string", "maxLength": 40 },
+        "strategyName": { "type": "string", "maxLength": 80 },
+        "symbol": { "type": "string", "maxLength": 32 },
+        "timeframe": { "type": "string", "maxLength": 8 },
+        "env": { "type": "string", "maxLength": 20 },
+        "dataSource": { "type": "string", "maxLength": 32 },
+        "candleCount": { "type": "number" },
+        "params": { "type": "object" },
+        "metrics": { "type": "object" },
+        "equityCurve": { "type": "array" },
+        "tradesPreview": { "type": "array" },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["ownerId", "strategyType", "symbol", "timeframe", "metrics", "createdAt"]
+    },
+    "Trade": {
+      "title": "Trade Execution",
+      "description": "Executed paper or live order record linked to a strategy or manual ticket.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "strategyId": { "type": "string", "maxLength": 128 },
+        "source": { "type": "string", "maxLength": 20 },
+        "mode": { "type": "string", "maxLength": 10 },
+        "env": { "type": "string", "maxLength": 20 },
+        "symbol": { "type": "string", "maxLength": 32 },
+        "side": { "type": "string", "maxLength": 8 },
+        "orderType": { "type": "string", "maxLength": 20 },
+        "size": { "type": "number" },
+        "price": { "type": "number" },
+        "notional": { "type": "number" },
+        "fee": { "type": "number" },
+        "realizedPnl": { "type": "number" },
+        "status": { "type": "string", "maxLength": 24 },
+        "exchangeOrderId": { "type": "string", "maxLength": 64 },
+        "reason": { "type": "string", "maxLength": 240 },
+        "executedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["ownerId", "mode", "symbol", "side", "size", "status", "executedAt"]
+    },
+    "PaperAccount": {
+      "title": "Paper Trading Account",
+      "description": "Simulated margin account balances and open perpetual positions.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "cashBalance": { "type": "number" },
+        "realizedPnl": { "type": "number" },
+        "totalFees": { "type": "number" },
+        "dailyRealizedPnl": { "type": "number" },
+        "dailyResetDate": { "type": "string", "maxLength": 16 },
+        "positions": { "type": "array" },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["ownerId", "cashBalance", "positions", "updatedAt"]
+    },
+    "RiskEvent": {
+      "title": "Risk Engine Audit Event",
+      "description": "Pre-trade risk approval, rejection, circuit breaker, or emergency kill switch audit record.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "code": { "type": "string", "maxLength": 40 },
+        "approved": { "type": "boolean" },
+        "mode": { "type": "string", "maxLength": 10 },
+        "symbol": { "type": "string", "maxLength": 32 },
+        "reason": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["ownerId", "code", "approved", "reason", "createdAt"]
+    },
+    "ApiKeyConfig": {
+      "title": "Encrypted API Key Record",
+      "description": "Server-only encrypted Delta Exchange API credentials (never readable or writable from browser clients).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "env": { "type": "string", "maxLength": 20 },
+        "label": { "type": "string", "maxLength": 64 },
+        "maskedKey": { "type": "string", "maxLength": 32 },
+        "encryptedKey": { "type": "object" },
+        "encryptedSecret": { "type": "object" },
+        "permissions": { "type": "object" },
+        "balances": { "type": "array" },
+        "latencyMs": { "type": "number" },
+        "verified": { "type": "boolean" },
+        "verifiedAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["ownerId", "env", "maskedKey", "verified", "updatedAt"]
+    },
+    "ControlState": {
+      "title": "Workspace Risk Controls",
+      "description": "Per-user kill switch status, live-arm state, and risk limits.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "killSwitchActive": { "type": "boolean" },
+        "liveArmed": { "type": "boolean" },
+        "liveArmedEnvs": { "type": "object" },
+        "defaultEnv": { "type": "string", "maxLength": 20 },
+        "riskLimits": { "type": "object" },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["ownerId", "killSwitchActive", "liveArmed", "riskLimits", "updatedAt"]
+    },
+    "CustomStrategy": {
+      "title": "Custom Code Strategy",
+      "description": "User-authored sandboxed JavaScript strategy code and default parameters.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 240 },
+        "code": { "type": "string", "maxLength": 16384 },
+        "defaultTimeframe": { "type": "string", "maxLength": 8 },
+        "params": { "type": "object" },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["ownerId", "name", "code", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/strategies/{strategyId}": {
+      "schema": "Strategy",
+      "description": "Automated Delta Exchange strategy bots owned by each user."
+    },
+    "/customStrategies/{strategyId}": {
+      "schema": "CustomStrategy",
+      "description": "User-authored custom JavaScript strategy definitions."
+    },
+    "/backtests/{backtestId}": {
+      "schema": "Backtest",
+      "description": "Saved historical backtest simulations and metrics."
+    },
+    "/trades/{tradeId}": {
+      "schema": "Trade",
+      "description": "Server-recorded paper and live trade execution logs."
+    },
+    "/paperAccounts/{accountId}": {
+      "schema": "PaperAccount",
+      "description": "Server-managed paper trading account ledger keyed by ownerId."
+    },
+    "/riskEvents/{eventId}": {
+      "schema": "RiskEvent",
+      "description": "Server-recorded risk gate approvals, blocks, and kill switch events."
+    },
+    "/apiKeyConfigs/{configId}": {
+      "schema": "ApiKeyConfig",
+      "description": "Server-only encrypted API key vault records (blocked from client SDK access)."
+    },
+    "/controlStates/{stateId}": {
+      "schema": "ControlState",
+      "description": "Server-managed user kill switch, live-arm gate, and risk limits keyed by ownerId."
+    }
+  }
+}

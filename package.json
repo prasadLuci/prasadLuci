@@ -1,0 +1,24 @@
+{
+  "name": "deltaforge-algo-trading",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "start": "node server.js",
+    "check": "node --check server.js && node --check lib/deltaClient.js && node --check lib/indicators.js && node --check lib/strategies.js && node --check lib/backtester.js && node --check lib/riskEngine.js && node --check lib/cryptoVault.js && node --check lib/paperBroker.js && node --check lib/marketFallback.js && node --check lib/customStrategyRunner.js && node --check lib/qjsWorker.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "firebase": "^11.4.0",
+    "firebase-admin": "^13.2.0",
+    "quickjs-emscripten": "^0.32.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.4",
+    "vite": "^6.2.0"
+  }
+}
