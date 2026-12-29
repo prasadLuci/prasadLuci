@@ -12,10 +12,10 @@ Full-stack automated crypto perpetuals trading terminal, strategy builder, backt
   - Classified error diagnostics for IP whitelist rejections (including outgoing IP readout), clock skew (`SignatureExpired`), environment mismatches, and rate limits.
 - **Server-Side Encrypted API Key Vault** (`lib/cryptoVault.js`)
   - API keys and secrets are **never** returned to the browser, logged, or stored plaintext.
-  - Encrypted with **AES-256-GCM**:
-    - Set `VAULT_ENCRYPTION_KEY` (16+ chars) to persist encrypted ciphertext across server restarts.
+  - Encrypted with **AES-256-GCM** (`v:2` envelopes bound with AAD `ownerId:env:field` and configurable `kid`):
+    - Set `VAULT_ENCRYPTION_KEY` (32+ chars; optional `VAULT_ENCRYPTION_KEY_ID` and `VAULT_KDF_SALT`) to persist encrypted ciphertext across server restarts.
     - Otherwise keys are encrypted with an ephemeral CSPRNG key in server RAM for the active session.
-  - Optional single-operator environment keys (`DELTA_API_KEY`, `DELTA_API_SECRET`, `DELTA_ENV`) are strictly gated behind `DELTA_OPERATOR_UID` or verified `DELTA_OPERATOR_EMAIL`.
+  - Optional single-operator environment keys (`DELTA_API_KEY`, `DELTA_API_SECRET`, `DELTA_ENV`) are strictly gated behind `DELTA_OPERATOR_UID` or verified `DELTA_OPERATOR_EMAIL`. Disconnecting an environment key in the UI disarms live trading for that environment without removing the server-side env key.
 - **Unified Strategy & Indicator Engine** (`lib/indicators.js`, `lib/strategies.js`)
   - 6 built-in quantitative strategies shared identically between backtesting and live execution:
     1. EMA Crossover Momentum (with Wilder RSI filter)
@@ -38,6 +38,11 @@ Full-stack automated crypto perpetuals trading terminal, strategy builder, backt
 1. Create an API key in Delta Exchange API Management with **Read Data** and **Trading** permissions only (never enable withdrawals).
 2. **Demo / Testnet first**: use [demo.delta.exchange](https://demo.delta.exchange/app/account/manageapikeys) with the `India Demo (Testnet)` environment selector before connecting production capital.
 3. **IP Whitelisting (Delta India)**: Delta India requires whitelisting India-located IPv4/IPv6 addresses for API keys (unless using an institutional account). Note that serverless cloud deployments may use non-Indian or rotating egress IPs; run locally or through a static whitelisted IP when trading Delta India production keys.
+
+## Deployment & Concurrency Notes
+
+- **Single-replica invariant (`--max=1`):** Order locks (`withUserOrderLock`), key-vault locks/epochs, bot cooldowns, rate-limit buckets, backoff timers, and the 15s strategy runner guard are process-local in memory. Keep Cloud Run configured with `--max=1` unless you migrate these primitives to shared distributed storage/leases.
+- **Firestore Retention / TTL:** `riskEvents` and paper `trades` include a 90-day `expireAt` timestamp ready for a Firestore TTL policy (live `trades` omit `expireAt` to preserve audit history).
 
 ## Local Development
 

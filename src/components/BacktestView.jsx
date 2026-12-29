@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { apiRequest } from '../api.js';
+import { auth } from '../firebase.js';
 import { CandlestickChart, EquityChart } from './Charts.jsx';
 
 export function BacktestView({
@@ -26,6 +27,7 @@ export function BacktestView({
   const [params, setParams] = useState({});
   const [running, setRunning] = useState(false);
   const [sweeping, setSweeping] = useState(false);
+  const [deletingId, setDeletingId] = useState(null);
   const [sweepResults, setSweepResults] = useState(null);
   const [result, setResult] = useState(null);
 
@@ -81,10 +83,11 @@ export function BacktestView({
           return;
         }
       }
-      const endpoint = saveToCloud && user ? '/api/backtests/run' : '/api/backtests/preview';
+      const canSave = saveToCloud && Boolean(auth.currentUser);
+      const endpoint = canSave ? '/api/backtests/run' : '/api/backtests/preview';
       const data = await apiRequest(endpoint, {
         method: 'POST',
-        requireAuth: saveToCloud,
+        requireAuth: canSave,
         body: {
           symbol,
           env,
@@ -101,12 +104,29 @@ export function BacktestView({
         },
       });
       setResult(data);
-      notify(saveToCloud ? 'Backtest completed and saved.' : 'Backtest preview completed.', 'success');
-      if (saveToCloud) await refreshData();
+      const saved = Boolean(canSave && data.id);
+      notify(saved ? 'Backtest completed and saved.' : 'Backtest preview completed.', 'success');
+      if (saved) await refreshData();
     } catch (err) {
       notify(err.message, 'error');
     } finally {
       setRunning(false);
+    }
+  }
+
+  async function deleteSavedReport(id) {
+    if (!id) return;
+    setDeletingId(id);
+    try {
+      await apiRequest(`/api/backtests/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        requireAuth: true,
+      });
+      notify('Deleted saved backtest report.', 'success');
+    } catch (err) {
+      notify(err.message, 'error');
+    } finally {
+      setDeletingId(null);
     }
   }
 
@@ -372,6 +392,7 @@ export function BacktestView({
                   <th>Max DD</th>
                   <th>Source</th>
                   <th>Date</th>
+                  <th></th>
                 </tr>
               </thead>
               <tbody>
@@ -387,6 +408,16 @@ export function BacktestView({
                     <td className="mono neg">-{b.metrics?.maxDrawdownPct ?? 0}%</td>
                     <td><span className={b.dataSource === 'delta_live' ? 'tag live-feed' : 'tag offline-feed'}>{b.dataSource === 'delta_live' ? 'Live Data' : 'Demo Data'}</span></td>
                     <td className="muted mono">{new Date(b.createdAt).toLocaleString()}</td>
+                    <td>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger-outline"
+                        disabled={deletingId === b.id}
+                        onClick={() => deleteSavedReport(b.id)}
+                      >
+                        {deletingId === b.id ? 'Deleting…' : 'Delete'}
+                      </button>
+                    </td>
                   </tr>
                 ))}
               </tbody>

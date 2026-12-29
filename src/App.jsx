@@ -138,7 +138,7 @@ export default function App() {
       );
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'backtests'), where('ownerId', '==', uid), orderBy('createdAt', 'desc'), limit(25)),
+          query(collection(db, 'backtests'), where('ownerId', '==', uid), orderBy('createdAt', 'desc'), limit(50)),
           (snap) => {
             const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
             setBacktests(list);
@@ -683,6 +683,7 @@ export default function App() {
               env={env}
               strategies={strategies}
               controlState={controlState}
+              user={user}
               ensureSignedIn={ensureSignedIn}
               refreshData={refreshUserData}
               notify={notify}
@@ -732,6 +733,7 @@ export default function App() {
               user={user}
               ensureSignedIn={ensureSignedIn}
               refreshKeys={refreshKeys}
+              refreshUserData={refreshUserData}
               notify={notify}
             />
           )}

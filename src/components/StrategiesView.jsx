@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { apiRequest } from '../api.js';
 
 export function StrategiesView({
@@ -8,6 +8,7 @@ export function StrategiesView({
   env,
   strategies,
   controlState,
+  user,
   ensureSignedIn,
   refreshData,
   notify,
@@ -26,18 +27,33 @@ export function StrategiesView({
   const [params, setParams] = useState({});
   const [creating, setCreating] = useState(false);
 
-  const [riskForm, setRiskForm] = useState({
+  const DEFAULT_RISK_FORM = {
     maxOrderNotionalUsd: 5000,
     maxOpenPositions: 5,
     maxDailyLossUsd: 500,
     maxLeverage: 20,
     cooldownSeconds: 10,
-  });
+  };
+  const [riskForm, setRiskForm] = useState(DEFAULT_RISK_FORM);
+  const prevUidRef = useRef(user?.uid || null);
+  const reqEpochRef = useRef(0);
 
   useEffect(() => {
-    if (controlState?.riskLimits) {
-      setRiskForm(controlState.riskLimits);
+    const nextUid = user?.uid || null;
+    const prevUid = prevUidRef.current;
+    prevUidRef.current = nextUid;
+    if (prevUid !== null && prevUid !== nextUid) {
+      reqEpochRef.current += 1;
+      setCustomStrategyId('');
+      setSelectedType((prev) => (prev === 'custom_code' ? (strategyCatalog[0]?.id || 'ema_cross') : prev));
+      setName('');
+      setParams({});
+      setCreating(false);
     }
+  }, [user?.uid, strategyCatalog]);
+
+  useEffect(() => {
+    setRiskForm({ ...DEFAULT_RISK_FORM, ...(controlState?.riskLimits || {}) });
   }, [controlState]);
 
   const activeCustom = selectedType === 'custom_code' ? customStrategies.find((c) => c.id === customStrategyId) : null;
@@ -68,9 +84,11 @@ export function StrategiesView({
   }, [prefill, clearPrefill]);
 
   async function handleCreate(startImmediately) {
+    const epoch = reqEpochRef.current;
     setCreating(true);
     try {
       const ok = await ensureSignedIn();
+      if (epoch !== reqEpochRef.current) return;
       if (!ok) {
         setCreating(false);
         return;
@@ -93,53 +111,64 @@ export function StrategiesView({
           startImmediately,
         },
       });
+      if (epoch !== reqEpochRef.current) return;
       notify(startImmediately ? 'Strategy bot created and started.' : 'Strategy bot saved (paused).', 'success');
       setName('');
       await refreshData();
     } catch (err) {
+      if (epoch !== reqEpochRef.current) return;
       notify(err.message, 'error');
     } finally {
-      setCreating(false);
+      if (epoch === reqEpochRef.current) setCreating(false);
     }
   }
 
   async function toggleBot(bot, nextStatus) {
+    const epoch = reqEpochRef.current;
     try {
       await apiRequest(`/api/strategies/${bot.id}`, {
         method: 'PATCH',
         requireAuth: true,
         body: { status: nextStatus },
       });
+      if (epoch !== reqEpochRef.current) return;
       notify(`${bot.name} → ${nextStatus.toUpperCase()}`, 'success');
       await refreshData();
     } catch (err) {
+      if (epoch !== reqEpochRef.current) return;
       notify(err.message, 'error');
     }
   }
 
   async function deleteBot(bot) {
+    const epoch = reqEpochRef.current;
     try {
       await apiRequest(`/api/strategies/${bot.id}`, { method: 'DELETE', requireAuth: true });
+      if (epoch !== reqEpochRef.current) return;
       notify(`Deleted ${bot.name}.`, 'success');
       await refreshData();
     } catch (err) {
+      if (epoch !== reqEpochRef.current) return;
       notify(err.message, 'error');
     }
   }
 
   async function saveRiskLimits(e) {
     e.preventDefault();
+    const epoch = reqEpochRef.current;
     try {
       const ok = await ensureSignedIn();
-      if (!ok) return;
+      if (epoch !== reqEpochRef.current || !ok) return;
       await apiRequest('/api/control-state', {
         method: 'POST',
         requireAuth: true,
         body: { riskLimits: riskForm },
       });
+      if (epoch !== reqEpochRef.current) return;
       notify('Global pre-trade risk limits updated.', 'success');
       await refreshData();
     } catch (err) {
+      if (epoch !== reqEpochRef.current) return;
       notify(err.message, 'error');
     }
   }

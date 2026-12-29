@@ -24,7 +24,7 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
     function isAuthenticated() {
-      return request.auth != null;
+      return request.auth != null && 'firebase' in request.auth.token && 'sign_in_provider' in request.auth.token.firebase && request.auth.token.firebase.sign_in_provider == 'google.com';
     }
 
     function isDocOwner() {
@@ -32,7 +32,7 @@ service cloud.firestore {
     }
 
     function isBoundedList() {
-      return isDocOwner() && request.query.limit != null && request.query.limit > 0 && request.query.limit <= 100;
+      return isDocOwner() && request.query.limit != null && request.query.limit is int && request.query.limit > 0 && request.query.limit <= 100;
     }
 
     function isExistingDocOwner() {

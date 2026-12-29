@@ -18,7 +18,7 @@ import { STRATEGY_CATALOG, evaluateStrategySeries, getStrategyMeta, normalizeStr
 import { runBacktest } from './lib/backtester.js';
 import { evaluateRiskGate, DEFAULT_RISK_LIMITS } from './lib/riskEngine.js';
 import { encryptSecret, decryptSecret, maskApiKey, getVaultPersistenceMode } from './lib/cryptoVault.js';
-import { createInitialPaperAccount, applyPaperOrder, enrichPaperPositions } from './lib/paperBroker.js';
+import { createInitialPaperAccount, applyPaperOrder, enrichPaperPositions, normalizeDailyPnl } from './lib/paperBroker.js';
 import { FALLBACK_PRODUCTS, generateFallbackTickers, generateFallbackCandles, generateFallbackOrderbook } from './lib/marketFallback.js';
 import { ema, rsi, atr } from './lib/indicators.js';
 import {
@@ -64,10 +64,28 @@ app.use(express.json({ limit: '128kb' }));
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  res.setHeader(
+    'Content-Security-Policy',
+    [
+      "default-src 'self'",
+      "script-src 'self' https://apis.google.com https://accounts.google.com",
+      "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+      "font-src 'self' https://fonts.gstatic.com data:",
+      "img-src 'self' data: https://*.googleusercontent.com",
+      "connect-src 'self' https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com https://www.googleapis.com https://apis.google.com https://accounts.google.com",
+      "frame-src 'self' https://*.firebaseapp.com https://accounts.google.com https://apis.google.com",
+      "object-src 'none'",
+      "base-uri 'self'",
+      "frame-ancestors 'self'",
+    ].join('; ')
+  );
   next();
 });
 
-// Bounded in-memory encrypted API key vault cache keyed by `${ownerId}:${env}` (configure VAULT_ENCRYPTION_KEY for persistent multi-user storage)
+// Single-replica invariant (--max=1 on Cloud Run): all in-memory locks, vault epochs, caches, rate buckets,
+// bot cooldowns, backoff timers, and runnerBusy assume a single Node.js process.
+// Bounded in-memory encrypted API key vault cache keyed by `${ownerId}:${env}` (configure VAULT_ENCRYPTION_KEY 32+ chars for persistence)
 const MAX_VAULT_ENTRIES = 2000;
 const memoryKeyVault = new Map();
 function setVaultEntry(key, val) {
@@ -112,7 +130,15 @@ function setCached(key, value, ttlMs) {
 }
 
 // Active automated bots last-order timestamps for cooldown enforcement
+const MAX_BOT_COOLDOWN_ENTRIES = 2000;
 const lastBotOrderMs = new Map();
+function setLastBotOrderMs(key, ts) {
+  lastBotOrderMs.delete(key);
+  lastBotOrderMs.set(key, ts);
+  if (lastBotOrderMs.size > MAX_BOT_COOLDOWN_ENTRIES) {
+    lastBotOrderMs.delete(lastBotOrderMs.keys().next().value);
+  }
+}
 
 // Per-owner async lock serializing live/paper trade order checks & placements
 const orderLocks = new Map();
@@ -178,8 +204,8 @@ function parseOptionalPositivePrice(raw, label) {
   }
   if (typeof raw === 'string' && !raw.trim()) return null;
   const n = Number(raw);
-  if (!Number.isFinite(n) || n <= 0) {
-    throw new Error(`${label} must be a positive number.`);
+  if (!Number.isFinite(n) || n <= 0 || n > 1e9) {
+    throw new Error(`${label} must be a positive number (<= 1,000,000,000).`);
   }
   return n;
 }
@@ -582,6 +608,9 @@ async function requireAuth(req, res, next) {
   }
   try {
     const decoded = await adminAuth.verifyIdToken(token, true);
+    if (decoded.firebase?.sign_in_provider !== 'google.com') {
+      return res.status(403).json({ error: 'Only Google Sign-In accounts are permitted.' });
+    }
     req.user = {
       uid: decoded.uid,
       email: decoded.email || null,
@@ -673,6 +702,7 @@ function summarizeCreds(rec) {
     latencyMs: rec.latencyMs || null,
     verifiedAt: rec.verifiedAt || null,
     updatedAt: rec.updatedAt || null,
+    source: rec.source === 'env' ? 'env' : 'vault',
     persistenceMode: rec.source === 'env' ? 'server_env' : getVaultPersistenceMode(),
   };
 }
@@ -712,6 +742,33 @@ async function getPaperAccount(ownerId) {
   return createInitialPaperAccount(ownerId);
 }
 
+const RETENTION_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+const pruningInFlight = new Set();
+
+async function pruneOldUserDocs(collectionName, ownerId, orderField, keepCount = 500, { modeFilter = null } = {}) {
+  if (!adminDb) return;
+  const key = `${collectionName}:${ownerId}`;
+  if (pruningInFlight.has(key)) return;
+  pruningInFlight.add(key);
+  try {
+    const snap = await adminDb
+      .collection(collectionName)
+      .where('ownerId', '==', ownerId)
+      .orderBy(orderField, 'desc')
+      .offset(keepCount)
+      .limit(50)
+      .get();
+    if (snap.empty) return;
+    const toDelete = modeFilter ? snap.docs.filter((d) => d.data().mode === modeFilter) : snap.docs;
+    if (!toDelete.length) return;
+    const batch = adminDb.batch();
+    for (const d of toDelete) batch.delete(d.ref);
+    await batch.commit();
+  } finally {
+    pruningInFlight.delete(key);
+  }
+}
+
 async function recordRiskEvent(ownerId, { code, approved, mode, symbol = '', reason }) {
   await adminDb.collection('riskEvents').add({
     ownerId,
@@ -721,7 +778,11 @@ async function recordRiskEvent(ownerId, { code, approved, mode, symbol = '', rea
     symbol: String(symbol || '').slice(0, 32),
     reason: String(reason || '').slice(0, 300),
     createdAt: new Date().toISOString(),
+    expireAt: new Date(Date.now() + RETENTION_TTL_MS),
   });
+  if (Math.random() < 0.05) {
+    pruneOldUserDocs('riskEvents', ownerId, 'createdAt', 500).catch(() => {});
+  }
 }
 
 // --- Public API Routes ---
@@ -1032,36 +1093,10 @@ app.delete('/api/keys', requireAuth, async (req, res) => {
     // Immediately invalidate any in-flight connect/test operations before async awaits
     bumpVaultEpoch(vaultKey);
 
-    // Disarm live trading for this specific environment TRANSACTIONALLY (never clobbers killSwitchActive!)
-    const ctrlRef = adminDb.collection('controlStates').doc(req.user.uid);
-    const liveArmedEnvs = await adminDb.runTransaction(async (tx) => {
-      const snap = await tx.get(ctrlRef);
-      const now = new Date().toISOString();
-      if (snap.exists) {
-        const data = snap.data();
-        const nextEnvs = { ...normalizeLiveArmedEnvs(data.liveArmedEnvs), [cleanEnv]: false };
-        tx.update(ctrlRef, {
-          liveArmedEnvs: nextEnvs,
-          liveArmed: Object.values(nextEnvs).some(Boolean),
-          updatedAt: now,
-        });
-        return nextEnvs;
-      }
-      const freshEnvs = emptyLiveArmedEnvs();
-      tx.set(ctrlRef, {
-        ownerId: req.user.uid,
-        killSwitchActive: false,
-        liveArmed: false,
-        liveArmedEnvs: freshEnvs,
-        defaultEnv: 'india_prod',
-        riskLimits: { ...DEFAULT_RISK_LIMITS },
-        updatedAt: now,
-      });
-      return freshEnvs;
-    });
-
-    // Clear RAM cache and delete persisted encrypted key inside the key vault lock
+    // Hold keyVaultLock across cache/doc deletion AND controlStates disarm so a concurrent live-arm cannot commit after disarm
     let deleteErr = null;
+    let liveArmedEnvs = emptyLiveArmedEnvs();
+    const ctrlRef = adminDb.collection('controlStates').doc(req.user.uid);
     await withKeyVaultLock(req.user.uid, async () => {
       bumpVaultEpoch(vaultKey);
       memoryKeyVault.delete(vaultKey);
@@ -1070,7 +1105,37 @@ app.delete('/api/keys', requireAuth, async (req, res) => {
       } catch (delErr) {
         const isNotFound = delErr?.code === 5 || /not.?found/i.test(String(delErr?.message || ''));
         if (!isNotFound) deleteErr = delErr;
+      } finally {
+        bumpVaultEpoch(vaultKey);
+        memoryKeyVault.delete(vaultKey);
       }
+
+      // Disarm live trading for this specific environment TRANSACTIONALLY (never clobbers killSwitchActive!)
+      liveArmedEnvs = await adminDb.runTransaction(async (tx) => {
+        const snap = await tx.get(ctrlRef);
+        const now = new Date().toISOString();
+        if (snap.exists) {
+          const data = snap.data();
+          const nextEnvs = { ...normalizeLiveArmedEnvs(data.liveArmedEnvs), [cleanEnv]: false };
+          tx.update(ctrlRef, {
+            liveArmedEnvs: nextEnvs,
+            liveArmed: Object.values(nextEnvs).some(Boolean),
+            updatedAt: now,
+          });
+          return nextEnvs;
+        }
+        const freshEnvs = emptyLiveArmedEnvs();
+        tx.set(ctrlRef, {
+          ownerId: req.user.uid,
+          killSwitchActive: false,
+          liveArmed: false,
+          liveArmedEnvs: freshEnvs,
+          defaultEnv: 'india_prod',
+          riskLimits: { ...DEFAULT_RISK_LIMITS },
+          updatedAt: now,
+        });
+        return freshEnvs;
+      });
     });
 
     if (deleteErr) {
@@ -1111,7 +1176,7 @@ app.get('/api/live/account', requireAuth, async (req, res) => {
     const [balances, positions, openOrders, fills] = await Promise.all([
       client.getWalletBalances(),
       client.getPositions(),
-      client.getOpenOrders({ states: 'pending' }),
+      client.getOpenOrders({ states: 'open,pending' }),
       client.getFills({ page_size: 30 }),
     ]);
     res.json({ env: cleanEnv, balances, positions, openOrders, fills, fetchedAt: new Date().toISOString() });
@@ -1146,6 +1211,12 @@ app.post('/api/live/cancel-order', requireAuth, async (req, res) => {
     if (!creds) return res.status(404).json({ error: 'No API key connected.' });
     const client = new DeltaClient({ env: cleanEnv, apiKey: creds.apiKey, apiSecret: creds.apiSecret });
     const result = await client.cancelOrder({ id: oid, productId: pid });
+    await recordRiskEvent(req.user.uid, {
+      code: 'LIVE_ORDER_CANCELLED',
+      approved: true,
+      mode: 'live',
+      reason: `Manually cancelled live order ${oid} (product ${pid}) on ${cleanEnv}.`,
+    }).catch(() => {});
     res.json({ ok: true, result });
   } catch (err) {
     return handleRouteError(res, err, 'live/cancel-order', { code: err.code || 'CANCEL_FAILED' });
@@ -1166,6 +1237,12 @@ app.post('/api/live/cancel-all', requireAuth, async (req, res) => {
     if (!creds) return res.status(404).json({ error: 'No API key connected.' });
     const client = new DeltaClient({ env: cleanEnv, apiKey: creds.apiKey, apiSecret: creds.apiSecret });
     const result = await client.cancelAllOrders({});
+    await recordRiskEvent(req.user.uid, {
+      code: 'LIVE_ORDERS_CANCELLED_ALL',
+      approved: true,
+      mode: 'live',
+      reason: `Manually requested cancel-all orders on ${cleanEnv}.`,
+    }).catch(() => {});
     res.json({ ok: true, result });
   } catch (err) {
     return handleRouteError(res, err, 'live/cancel-all', { code: err.code || 'CANCEL_ALL_FAILED' });
@@ -1567,11 +1644,12 @@ async function executeTradeOrder({
 
   return withUserOrderLock(ownerId, async () => {
     const startVaultEpoch = getVaultEpoch(`${ownerId}:${cleanEnv}`);
-    const [ctrl, paperAcc, creds] = await Promise.all([
+    const [ctrl, rawPaperAcc, creds] = await Promise.all([
       getControlState(ownerId),
       getPaperAccount(ownerId),
       getStoredCredentials(ownerId, cleanEnv, user),
     ]);
+    const paperAcc = cleanMode === 'paper' ? normalizeDailyPnl(rawPaperAcc) : rawPaperAcc;
 
     if (closeExistingPaper) {
       if (cleanMode !== 'paper') throw makeValidationError('Close button supports paper positions only.');
@@ -1600,10 +1678,9 @@ async function executeTradeOrder({
       // Fail-closed live verification directly against Delta Exchange REST API
       try {
         const preClient = new DeltaClient({ env: cleanEnv, apiKey: creds.apiKey, apiSecret: creds.apiSecret });
-        const [liveTicker, livePositions, livePending] = await Promise.all([
+        const [liveTicker, livePositions] = await Promise.all([
           preClient.getTicker(cleanSym),
           preClient.getPositions(),
-          preClient.getOpenOrders({ states: 'pending' }),
         ]);
         marketPrice = liveTicker ? Number(liveTicker.close || liveTicker.mark_price || 0) : 0;
         contractValue = liveTicker ? Number(liveTicker.contract_value || 0) : 0;
@@ -1612,10 +1689,37 @@ async function executeTradeOrder({
         if (!liveTicker || !Number.isFinite(marketPrice) || marketPrice <= 0 || !Number.isFinite(contractValue) || contractValue <= 0 || !Number.isSafeInteger(productId) || productId <= 0) {
           throw new Error(`Real Delta Exchange ticker/product metadata missing or invalid for ${cleanSym}.`);
         }
-        if (!Array.isArray(livePositions) || !Array.isArray(livePending)) {
-          throw new Error('Delta Exchange returned an unexpected positions or pending orders payload.');
+        if (!Array.isArray(livePositions)) {
+          throw new Error('Delta Exchange returned an unexpected positions payload.');
         }
-        const pendingEntries = livePending.filter((o) => !o?.reduce_only).length;
+
+        // Paginate pending open orders with strict cap so maxOpenPositions cannot be undercounted
+        let orderCursor = undefined;
+        let orderPages = 0;
+        let ordersComplete = false;
+        let pendingEntries = 0;
+        while (orderPages < 5 && !ordersComplete) {
+          orderPages++;
+          const oPage = await preClient.getOpenOrdersPage(
+            orderCursor ? { states: 'open,pending', page_size: 100, after: orderCursor } : { states: 'open,pending', page_size: 100 }
+          );
+          if (!Array.isArray(oPage.result)) {
+            throw new Error('Delta Exchange returned an unexpected pending orders payload.');
+          }
+          if (oPage.result.length === 0) {
+            ordersComplete = true;
+            break;
+          }
+          pendingEntries += oPage.result.filter((o) => o?.reduce_only !== true).length;
+          orderCursor = oPage.meta?.after || null;
+          if (!orderCursor) {
+            ordersComplete = true;
+            break;
+          }
+        }
+        if (!ordersComplete) {
+          throw new Error('Too many pending orders (>500) to verify open position limit automatically.');
+        }
         openPositionsCount = livePositions.filter((p) => Number(p.size || 0) !== 0).length + pendingEntries;
 
         // Paginate today's UTC fills with strict timestamp, monotonicity, and finite numeric validation
@@ -1766,9 +1870,13 @@ async function executeTradeOrder({
         exchangeOrderId: `paper_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
         reason: cleanReason,
         executedAt: fill.executedAt,
+        expireAt: new Date(Date.now() + RETENTION_TTL_MS),
       };
       const tradeRef = await adminDb.collection('trades').add(tradeDoc);
-      if (cleanSource === 'bot' && cleanStrategyId) lastBotOrderMs.set(`${ownerId}:${cleanStrategyId}`, Date.now());
+      if (Math.random() < 0.05) {
+        pruneOldUserDocs('trades', ownerId, 'executedAt', 500, { modeFilter: 'paper' }).catch(() => {});
+      }
+      if (cleanSource === 'bot' && cleanStrategyId) setLastBotOrderMs(`${ownerId}:${cleanStrategyId}`, Date.now());
       return { trade: { id: tradeRef.id, ...tradeDoc }, fill, account: updatedAcc };
     }
 
@@ -1826,7 +1934,7 @@ async function executeTradeOrder({
         const bData = botSnap.exists ? botSnap.data() : null;
         const stableParamsLocal = (obj) => {
           const clean = isPlainObject(obj) ? obj : {};
-          return JSON.stringify(Object.keys(clean).sort().reduce((acc, k) => { acc[k] = clean[k]; return acc; }, {}));
+          return JSON.stringify(Object.keys(clean).sort().reduce((acc, k) => { acc[k] = clean[k]; return acc; }, Object.create(null)));
         };
         const snapshotMismatch =
           expectedBotSnapshot &&
@@ -1835,7 +1943,12 @@ async function executeTradeOrder({
             (bData?.customStrategyId || '') !== expectedBotSnapshot.customStrategyId ||
             bData?.direction !== expectedBotSnapshot.direction ||
             stableParamsLocal(bData?.params) !== expectedBotSnapshot.paramsHash ||
-            (csRef && (!csSnap?.exists || csSnap.data().ownerId !== ownerId || (csSnap.data().updatedAt || null) !== expectedBotSnapshot.customStrategyUpdatedAt))
+            (csRef &&
+              (!csSnap?.exists ||
+                csSnap.data().ownerId !== ownerId ||
+                (Number.isInteger(csSnap.data().revision) ? csSnap.data().revision : null) !==
+                  (expectedBotSnapshot.customStrategyRevision ?? null) ||
+                (csSnap.data().updatedAt || null) !== expectedBotSnapshot.customStrategyUpdatedAt))
           );
         if (
           !bData ||
@@ -1918,7 +2031,7 @@ async function executeTradeOrder({
       executedAt: new Date().toISOString(),
     };
     const tradeRef = await adminDb.collection('trades').add(tradeDoc);
-    if (cleanSource === 'bot' && cleanStrategyId) lastBotOrderMs.set(`${ownerId}:${cleanStrategyId}`, Date.now());
+    if (cleanSource === 'bot' && cleanStrategyId) setLastBotOrderMs(`${ownerId}:${cleanStrategyId}`, Date.now());
     return { trade: { id: tradeRef.id, ...tradeDoc }, exchangeOrder: orderRes };
   });
 }
@@ -2327,7 +2440,7 @@ app.get('/api/backtests', requireAuth, async (req, res) => {
       .collection('backtests')
       .where('ownerId', '==', req.user.uid)
       .orderBy('createdAt', 'desc')
-      .limit(25)
+      .limit(50)
       .get();
     const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
     res.json({ backtests: list });
@@ -2459,19 +2572,24 @@ app.post('/api/custom-strategies/test', requireAuth, async (req, res) => {
       throw makeValidationError(sbErr.message, 400);
     }
 
-    const bt = runBacktest({
-      candles: candlePack.candles,
-      strategyType: 'custom_code',
-      customName: name.trim() ? name.trim().slice(0, 80) : 'Custom Strategy',
-      params: evalResult.params,
-      precomputedEval: evalResult,
-      initialCapital: opts.initialCapital,
-      positionPct: opts.positionPct,
-      leverage: opts.leverage,
-      feeBps: opts.feeBps,
-      slippageBps: opts.slippageBps,
-      direction: opts.direction,
-    });
+    let bt;
+    try {
+      bt = runBacktest({
+        candles: candlePack.candles,
+        strategyType: 'custom_code',
+        customName: name.trim() ? name.trim().slice(0, 80) : 'Custom Strategy',
+        params: evalResult.params,
+        precomputedEval: evalResult,
+        initialCapital: opts.initialCapital,
+        positionPct: opts.positionPct,
+        leverage: opts.leverage,
+        feeBps: opts.feeBps,
+        slippageBps: opts.slippageBps,
+        direction: opts.direction,
+      });
+    } catch (btErr) {
+      throw makeValidationError(btErr.message, 400);
+    }
 
     res.json({
       ok: true,
@@ -2550,6 +2668,7 @@ app.post('/api/custom-strategies', requireAuth, async (req, res) => {
       code: cleanCode,
       defaultTimeframe: defaultTimeframe !== undefined ? defaultTimeframe : '15m',
       params: cleanParams,
+      revision: 1,
       createdAt: now,
       updatedAt: now,
     };
@@ -2621,8 +2740,12 @@ app.patch('/api/custom-strategies/:id', requireAuth, async (req, res) => {
       if (!snap.exists || snap.data().ownerId !== req.user.uid) {
         throw makeValidationError('Custom strategy not found.', 404);
       }
-      tx.update(ref, updates);
-      return { id: snap.id, ...snap.data(), ...updates };
+      const nextUpdates = {
+        ...updates,
+        revision: (Number.isInteger(snap.data().revision) ? snap.data().revision : 1) + 1,
+      };
+      tx.update(ref, nextUpdates);
+      return { id: snap.id, ...snap.data(), ...nextUpdates };
     });
     res.json({ ok: true, customStrategy: updated });
   } catch (err) {
@@ -2869,22 +2992,61 @@ app.get('/api/risk-events', requireAuth, async (req, res) => {
 // --- Automated Strategy Runner Loop (15s tick) ---
 
 let runnerBusy = false;
+const botBackoff = new Map(); // botId -> { count, nextAtMs }
+const MAX_BOT_BACKOFF_ENTRIES = 1000;
+const MAX_CUSTOM_BOTS_PER_USER_PER_TICK = 2;
+
+const MAX_BOTS_PER_TICK = 20;
+
+function recordBotFailure(botId) {
+  const prev = botBackoff.get(botId) || { count: 0, nextAtMs: 0 };
+  const count = Math.min(10, prev.count + 1);
+  const delaySec = Math.min(600, 15 * Math.pow(2, count));
+  botBackoff.delete(botId);
+  botBackoff.set(botId, { count, nextAtMs: Date.now() + delaySec * 1000 });
+  if (botBackoff.size > MAX_BOT_BACKOFF_ENTRIES) {
+    botBackoff.delete(botBackoff.keys().next().value);
+  }
+  return count;
+}
+
 async function evaluateRunningStrategies() {
   if (!adminDb || runnerBusy) return;
   runnerBusy = true;
   try {
-    // Ordered by lastEvaluatedAt ASC (backed by composite index) for fair round-robin with zero starvation
+    // Fetch up to 100 running bots ordered by lastEvaluatedAt ASC (backed by composite index) and interleave round-robin per owner
+    // so one tenant's backed-off or custom_code bots cannot starve other tenants' bots.
     const runningSnap = await adminDb
       .collection('strategies')
       .where('status', '==', 'running')
       .orderBy('lastEvaluatedAt', 'asc')
-      .limit(20)
+      .limit(100)
       .get();
     if (runningSnap.empty) return;
 
+    const byOwner = new Map();
+    for (const d of runningSnap.docs) {
+      const ownerId = d.data().ownerId || '__unknown__';
+      if (!byOwner.has(ownerId)) byOwner.set(ownerId, []);
+      byOwner.get(ownerId).push(d);
+    }
+    const queue = [];
+    let added = true;
+    let round = 0;
+    while (added) {
+      added = false;
+      for (const docs of byOwner.values()) {
+        if (round < docs.length) {
+          queue.push(docs[round]);
+          added = true;
+        }
+      }
+      round++;
+    }
+
     const stableParams = (obj) => {
       const clean = isPlainObject(obj) ? obj : {};
-      return JSON.stringify(Object.keys(clean).sort().reduce((acc, k) => { acc[k] = clean[k]; return acc; }, {}));
+      return JSON.stringify(Object.keys(clean).sort().reduce((acc, k) => { acc[k] = clean[k]; return acc; }, Object.create(null)));
     };
     const safeBotUpdate = async (ref, fields, { requireRunning = false } = {}) => {
       await adminDb.runTransaction(async (tx) => {
@@ -2894,13 +3056,25 @@ async function evaluateRunningStrategies() {
         tx.update(ref, fields);
       });
     };
+    const customRunsByOwner = new Map();
+    let evaluatedThisTick = 0;
 
-    for (const doc of runningSnap.docs) {
+    for (const doc of queue) {
+      if (evaluatedThisTick >= MAX_BOTS_PER_TICK) break;
       const bot = { id: doc.id, ...doc.data() };
+      const backoff = botBackoff.get(bot.id);
+      if (backoff && Date.now() < backoff.nextAtMs) {
+        continue;
+      }
+      if (bot.strategyType === 'custom_code' && (customRunsByOwner.get(bot.ownerId) || 0) >= MAX_CUSTOM_BOTS_PER_USER_PER_TICK) {
+        continue;
+      }
+      evaluatedThisTick++;
       try {
         const ctrl = await getControlState(bot.ownerId);
         if (ctrl.killSwitchActive) {
           await safeBotUpdate(doc.ref, { status: 'paused', lastSignal: 'Paused: Kill Switch active', updatedAt: new Date().toISOString() }, { requireRunning: true });
+          botBackoff.delete(bot.id);
           continue;
         }
         if (bot.mode === 'live' && !isEnvArmed(ctrl, bot.env)) {
@@ -2908,6 +3082,7 @@ async function evaluateRunningStrategies() {
             lastEvaluatedAt: new Date().toISOString(),
             lastSignal: `Holding: LIVE mode not armed for ${bot.env}`.slice(0, 240),
           }, { requireRunning: true });
+          botBackoff.delete(bot.id);
           continue;
         }
         const candlePack = await fetchPublicCandles(bot.symbol, bot.timeframe, 120, bot.env);
@@ -2917,6 +3092,7 @@ async function evaluateRunningStrategies() {
             lastEvaluatedAt: new Date().toISOString(),
             lastSignal: 'Paused evaluation: live Delta candle feed unavailable (fail closed)',
           }, { requireRunning: true });
+          botBackoff.delete(bot.id);
           continue;
         }
 
@@ -2926,14 +3102,18 @@ async function evaluateRunningStrategies() {
             lastEvaluatedAt: new Date().toISOString(),
             lastSignal: `Waiting for ≥ 30 closed candles (${closedCandles.length} available)`,
           }, { requireRunning: true });
+          botBackoff.delete(bot.id);
           continue;
         }
 
         const latestBar = closedCandles[closedCandles.length - 1];
         let evaluation;
         let customStrategyUpdatedAt = null;
+        let customStrategyRevision = null;
         let csRef = null;
         if (bot.strategyType === 'custom_code') {
+          const used = customRunsByOwner.get(bot.ownerId) || 0;
+          if (used >= MAX_CUSTOM_BOTS_PER_USER_PER_TICK) continue;
           if (!isValidDocId(bot.customStrategyId)) {
             throw new Error('Missing or invalid linked custom strategy ID.');
           }
@@ -2942,17 +3122,21 @@ async function evaluateRunningStrategies() {
           if (!csSnap.exists || csSnap.data().ownerId !== bot.ownerId) {
             throw new Error('Linked custom strategy missing or unauthorized.');
           }
-          customStrategyUpdatedAt = csSnap.data().updatedAt || null;
+          const csData = csSnap.data();
+          customStrategyUpdatedAt = csData.updatedAt || null;
+          customStrategyRevision = Number.isInteger(csData.revision) ? csData.revision : null;
+          customRunsByOwner.set(bot.ownerId, used + 1);
           evaluation = await runCustomStrategyCode({
-            code: csSnap.data().code,
+            code: csData.code,
             candles: closedCandles,
-            params: { ...(csSnap.data().params || {}), ...(bot.params || {}) },
+            params: { ...(csData.params || {}), ...(bot.params || {}) },
             timeoutMs: 1200,
             isBot: true,
           });
         } else {
           evaluation = evaluateStrategySeries(bot.strategyType, closedCandles, bot.params);
         }
+        botBackoff.delete(bot.id);
         const lastIdx = closedCandles.length - 1;
         const signal = evaluation.signals[lastIdx];
         const reason = evaluation.reasons[lastIdx] || 'No entry trigger on latest closed candle';
@@ -3002,7 +3186,12 @@ async function evaluateRunningStrategies() {
             return { skip: true };
           }
           if (csRef) {
-            if (!csTxSnap?.exists || csTxSnap.data().ownerId !== bot.ownerId || (csTxSnap.data().updatedAt || null) !== customStrategyUpdatedAt) {
+            if (!csTxSnap?.exists || csTxSnap.data().ownerId !== bot.ownerId) {
+              return { skip: true };
+            }
+            const csTxData = csTxSnap.data();
+            const csTxRev = Number.isInteger(csTxData.revision) ? csTxData.revision : null;
+            if (csTxRev !== customStrategyRevision || (csTxData.updatedAt || null) !== customStrategyUpdatedAt) {
               return { skip: true };
             }
           }
@@ -3050,6 +3239,7 @@ async function evaluateRunningStrategies() {
             direction: freshBot.direction,
             paramsHash: stableParams(freshBot.params),
             customStrategyUpdatedAt,
+            customStrategyRevision,
           },
         });
 
@@ -3062,11 +3252,15 @@ async function evaluateRunningStrategies() {
           updatedAt: now,
         });
       } catch (botErr) {
+        const failCount = recordBotFailure(bot.id);
+        const autoPause = bot.strategyType === 'custom_code' && failCount >= 5;
+        if (autoPause) botBackoff.delete(bot.id);
         await safeBotUpdate(doc.ref, {
+          ...(autoPause ? { status: 'paused' } : {}),
           lastEvaluatedAt: new Date().toISOString(),
-          lastSignal: `Blocked/Error: ${botErr.message}`.slice(0, 230),
+          lastSignal: `${autoPause ? 'Auto-paused (5 consecutive errors): ' : 'Blocked/Error: '}${botErr.message}`.slice(0, 230),
           'stats.errors': FieldValue.increment(1),
-        }).catch(() => {});
+        }, { requireRunning: true }).catch(() => {});
       }
     }
   } catch (err) {
@@ -3090,6 +3284,9 @@ if (fs.existsSync(distDir)) {
 }
 
 app.use((err, req, res, _next) => {
+  if (err?.type === 'entity.parse.failed' || err instanceof SyntaxError) {
+    return res.status(400).json({ error: 'Malformed JSON request body.' });
+  }
   console.error('Unhandled API error:', err);
   res.status(500).json({ error: 'Internal server error' });
 });

@@ -18,20 +18,21 @@ export const OperationType = {
 
 export function handleFirestoreError(error, operationType, path) {
   const u = auth.currentUser;
+  const isDev = Boolean(import.meta?.env?.DEV);
   const errInfo = {
     error: error instanceof Error ? error.message : String(error),
     operationType,
     path,
     authInfo: {
       userId: u?.uid || null,
-      email: u?.email || null,
+      ...(isDev ? { email: u?.email || null } : {}),
       emailVerified: u?.emailVerified ?? null,
       isAnonymous: u?.isAnonymous ?? null,
       tenantId: u?.tenantId || null,
       providerInfo:
         u?.providerData?.map((p) => ({
           providerId: p.providerId,
-          email: p.email,
+          ...(isDev ? { email: p.email } : {}),
         })) || [],
     },
   };

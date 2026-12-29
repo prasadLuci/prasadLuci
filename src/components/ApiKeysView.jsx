@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { apiRequest } from '../api.js';
 
 export function ApiKeysView({
@@ -9,6 +9,7 @@ export function ApiKeysView({
   user,
   ensureSignedIn,
   refreshKeys,
+  refreshUserData,
   notify,
 }) {
   const [label, setLabel] = useState('Primary Algo Key');
@@ -17,6 +18,22 @@ export function ApiKeysView({
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
   const [diag, setDiag] = useState(null);
+  const prevUidRef = useRef(user?.uid || null);
+  const reqEpochRef = useRef(0);
+
+  useEffect(() => {
+    const nextUid = user?.uid || null;
+    const prevUid = prevUidRef.current;
+    prevUidRef.current = nextUid;
+    if (prevUid !== null && prevUid !== nextUid) {
+      reqEpochRef.current += 1;
+      setApiKey('');
+      setApiSecret('');
+      setDiag(null);
+      setBusy(false);
+      setTesting(false);
+    }
+  }, [user?.uid]);
 
   const envObj = environments.find((e) => e.id === env) || environments[0];
   const connected = keyStatus?.keys?.[env] || null;
@@ -24,10 +41,12 @@ export function ApiKeysView({
 
   async function handleConnect(e) {
     e.preventDefault();
+    const epoch = reqEpochRef.current;
     setDiag(null);
     setBusy(true);
     try {
       const ok = await ensureSignedIn();
+      if (epoch !== reqEpochRef.current) return;
       if (!ok) {
         setBusy(false);
         return;
@@ -37,6 +56,7 @@ export function ApiKeysView({
         requireAuth: true,
         body: { env, label, apiKey, apiSecret },
       });
+      if (epoch !== reqEpochRef.current) return;
       setApiKey('');
       setApiSecret('');
       setDiag({
@@ -46,8 +66,9 @@ export function ApiKeysView({
         balances: res.balances || [],
       });
       notify(`Connected ${envObj?.label} API key successfully.`, 'success');
-      await refreshKeys();
+      await (refreshUserData ? refreshUserData() : refreshKeys());
     } catch (err) {
+      if (epoch !== reqEpochRef.current) return;
       setDiag({
         ok: false,
         title: err.code || 'Verification Failed',
@@ -57,11 +78,12 @@ export function ApiKeysView({
       });
       notify(err.message, 'error');
     } finally {
-      setBusy(false);
+      if (epoch === reqEpochRef.current) setBusy(false);
     }
   }
 
   async function handleTest() {
+    const epoch = reqEpochRef.current;
     setTesting(true);
     setDiag(null);
     try {
@@ -70,6 +92,7 @@ export function ApiKeysView({
         requireAuth: true,
         body: { env },
       });
+      if (epoch !== reqEpochRef.current) return;
       setDiag({
         ok: true,
         title: 'Signature & Connectivity Check Passed',
@@ -79,6 +102,7 @@ export function ApiKeysView({
       notify('API key check passed.', 'success');
       await refreshKeys();
     } catch (err) {
+      if (epoch !== reqEpochRef.current) return;
       setDiag({
         ok: false,
         title: err.code || 'Connection Check Failed',
@@ -88,24 +112,27 @@ export function ApiKeysView({
       });
       notify(err.message, 'error');
     } finally {
-      setTesting(false);
+      if (epoch === reqEpochRef.current) setTesting(false);
     }
   }
 
   async function handleDisconnect() {
+    const epoch = reqEpochRef.current;
     setBusy(true);
     try {
       await apiRequest(`/api/keys?env=${encodeURIComponent(env)}`, {
         method: 'DELETE',
         requireAuth: true,
       });
+      if (epoch !== reqEpochRef.current) return;
       setDiag(null);
       notify(`Disconnected ${envObj?.label} API key and disarmed live mode.`, 'success');
-      await refreshKeys();
+      await (refreshUserData ? refreshUserData() : refreshKeys());
     } catch (err) {
+      if (epoch !== reqEpochRef.current) return;
       notify(err.message, 'error');
     } finally {
-      setBusy(false);
+      if (epoch === reqEpochRef.current) setBusy(false);
     }
   }
 
@@ -274,9 +301,14 @@ export function ApiKeysView({
                     {testing ? 'Testing…' : 'Re-verify Signature'}
                   </button>
                   <button type="button" className="btn btn-danger-outline" onClick={handleDisconnect} disabled={busy}>
-                    Disconnect Key
+                    {connected.source === 'env' ? 'Disarm Live Mode' : 'Disconnect Key'}
                   </button>
                 </div>
+                {connected.source === 'env' && (
+                  <div className="muted" style={{ fontSize: 11.5 }}>
+                    Loaded from server environment (<code>DELTA_API_KEY</code>). Disconnecting disarms live trading for this environment without removing the server env key.
+                  </div>
+                )}
               </>
             ) : (
               <div className="empty-state">
