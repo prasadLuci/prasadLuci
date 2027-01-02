@@ -11,6 +11,7 @@ import { BacktestView } from './components/BacktestView.jsx';
 import { PortfolioView } from './components/PortfolioView.jsx';
 import { CodeLabView } from './components/CodeLabView.jsx';
 import { ScreenerView } from './components/ScreenerView.jsx';
+import { WebhooksView } from './components/WebhooksView.jsx';
 
 const TIMEFRAMES = ['1m', '3m', '5m', '15m', '30m', '1h', '4h', '1d'];
 const DEFAULT_CONTROL_STATE = {
@@ -25,6 +26,7 @@ function NavIcon({ name }) {
   if (name === 'terminal') return <svg {...props}><path d="M3 17l5-5 4 4 9-9" /><path d="M14 7h7v7" /></svg>;
   if (name === 'screener') return <svg {...props}><circle cx="11" cy="11" r="7" /><path d="m21 21-4.3-4.3" /></svg>;
   if (name === 'codelab') return <svg {...props}><polyline points="16 18 22 12 16 6" /><polyline points="8 6 2 12 8 18" /></svg>;
+  if (name === 'webhooks') return <svg {...props}><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" /><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" /></svg>;
   if (name === 'strategies') return <svg {...props}><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" /></svg>;
   if (name === 'backtest') return <svg {...props}><rect x="3" y="3" width="18" height="18" rx="2" /><path d="M7 15l3-4 3 3 4-6" /></svg>;
   if (name === 'portfolio') return <svg {...props}><path d="M21 12V7H5a2 2 0 0 1 0-4h14v4" /><path d="M3 5v14a2 2 0 0 0 2 2h16v-5" /><path d="M18 12a2 2 0 0 0 0 4h4v-4Z" /></svg>;
@@ -57,6 +59,10 @@ export default function App() {
 
   const [strategies, setStrategies] = useState([]);
   const [customStrategies, setCustomStrategies] = useState([]);
+  const [webhooks, setWebhooks] = useState([]);
+  const [deltaWebhooks, setDeltaWebhooks] = useState([]);
+  const [webhookLogs, setWebhookLogs] = useState([]);
+  const [webhookStrategyId, setWebhookStrategyId] = useState('');
   const [backtests, setBacktests] = useState([]);
   const [trades, setTrades] = useState([]);
   const [riskEvents, setRiskEvents] = useState([]);
@@ -100,6 +106,10 @@ export default function App() {
         userRefreshSeq.current += 1;
         setStrategies([]);
         setCustomStrategies([]);
+        setWebhooks([]);
+        setDeltaWebhooks([]);
+        setWebhookLogs([]);
+        setWebhookStrategyId('');
         setBacktests([]);
         setTrades([]);
         setRiskEvents([]);
@@ -134,6 +144,16 @@ export default function App() {
             setCustomStrategies(list);
           },
           (err) => handleFirestoreError(err, OperationType.LIST, 'customStrategies')
+        )
+      );
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'webhookLogs'), where('ownerId', '==', uid), orderBy('receivedAt', 'desc'), limit(60)),
+          (snap) => {
+            const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+            setWebhookLogs(list);
+          },
+          (err) => handleFirestoreError(err, OperationType.LIST, 'webhookLogs')
         )
       );
       unsubs.push(
@@ -207,15 +227,19 @@ export default function App() {
     if (!auth.currentUser) return;
     const seq = ++userRefreshSeq.current;
     try {
-      const [ctrl, paper, ks] = await Promise.all([
+      const [ctrl, paper, ks, wh, dw] = await Promise.all([
         apiRequest('/api/control-state', { requireAuth: true }),
         apiRequest(`/api/paper/account?env=${encodeURIComponent(env)}`, { requireAuth: true }),
         apiRequest('/api/keys/status', { requireAuth: true }),
+        apiRequest('/api/webhooks', { requireAuth: true }).catch(() => ({ webhooks: [] })),
+        apiRequest('/api/delta-webhooks', { requireAuth: true }).catch(() => ({ deltaWebhooks: [] })),
       ]);
       if (seq !== userRefreshSeq.current) return;
       setControlState(ctrl);
       setPaperAccount(paper);
       setKeyStatus(ks);
+      setWebhooks(wh.webhooks || []);
+      setDeltaWebhooks(dw.deltaWebhooks || []);
       if (!ctrl.liveArmedEnvs?.[env]) setMode('paper');
     } catch {}
   }, [env]);
@@ -454,7 +478,8 @@ export default function App() {
           {[
             { id: 'terminal', label: 'Terminal' },
             { id: 'screener', label: 'Screener' },
-            { id: 'codelab', label: 'Code Lab' },
+            { id: 'codelab', label: 'Pine Studio' },
+            { id: 'webhooks', label: 'Webhooks' },
             { id: 'strategies', label: 'Strategies' },
             { id: 'backtest', label: 'Backtest' },
             { id: 'portfolio', label: 'Portfolio' },
@@ -665,13 +690,37 @@ export default function App() {
               env={env}
               tickers={tickers}
               customStrategies={customStrategies}
+              webhooks={webhooks}
               user={user}
               ensureSignedIn={ensureSignedIn}
               onDeployCustomBot={(cfg) => {
                 setBotPrefill(cfg);
                 setTab('strategies');
               }}
+              onOpenWebhooks={(stratId) => {
+                setWebhookStrategyId(stratId || '');
+                setTab('webhooks');
+              }}
               notify={notify}
+            />
+          )}
+
+          {tab === 'webhooks' && (
+            <WebhooksView
+              env={env}
+              tickers={tickers}
+              customStrategies={customStrategies}
+              webhookLogs={webhookLogs}
+              webhooks={webhooks}
+              setWebhooks={setWebhooks}
+              deltaWebhooks={deltaWebhooks}
+              setDeltaWebhooks={setDeltaWebhooks}
+              user={user}
+              ensureSignedIn={ensureSignedIn}
+              refreshData={refreshUserData}
+              onOpenPineStudio={() => setTab('codelab')}
+              notify={notify}
+              initialStrategyId={webhookStrategyId}
             />
           )}
 
@@ -679,6 +728,7 @@ export default function App() {
             <StrategiesView
               strategyCatalog={strategyCatalog}
               customStrategies={customStrategies}
+              deltaWebhooks={deltaWebhooks}
               tickers={tickers}
               env={env}
               strategies={strategies}
@@ -686,6 +736,7 @@ export default function App() {
               user={user}
               ensureSignedIn={ensureSignedIn}
               refreshData={refreshUserData}
+              onOpenWebhooks={() => setTab('webhooks')}
               notify={notify}
               prefill={botPrefill}
               clearPrefill={() => setBotPrefill(null)}

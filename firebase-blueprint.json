@@ -9,6 +9,8 @@
         "name": { "type": "string", "maxLength": 80 },
         "strategyType": { "type": "string", "maxLength": 40, "pattern": "^[a-z_]+$" },
         "customStrategyId": { "type": "string", "maxLength": 128 },
+        "deltaWebhookId": { "type": "string", "maxLength": 128 },
+        "lastBotSide": { "type": "string", "maxLength": 10 },
         "symbol": { "type": "string", "maxLength": 32, "pattern": "^[A-Z0-9_-]+$" },
         "env": { "type": "string", "maxLength": 20 },
         "timeframe": { "type": "string", "maxLength": 8 },
@@ -149,6 +151,7 @@
         "ownerId": { "type": "string", "maxLength": 128 },
         "name": { "type": "string", "maxLength": 80 },
         "description": { "type": "string", "maxLength": 240 },
+        "language": { "type": "string", "maxLength": 20 },
         "code": { "type": "string", "maxLength": 16384 },
         "defaultTimeframe": { "type": "string", "maxLength": 8 },
         "params": { "type": "object" },
@@ -157,6 +160,85 @@
         "updatedAt": { "type": "string", "maxLength": 40 }
       },
       "required": ["ownerId", "name", "code", "createdAt", "updatedAt"]
+    },
+    "Webhook": {
+      "title": "TradingView Webhook Endpoint",
+      "description": "Server-only webhook configuration with hashed secret token (never readable or writable from browser clients).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 80 },
+        "enabled": { "type": "boolean" },
+        "mode": { "type": "string", "maxLength": 10 },
+        "env": { "type": "string", "maxLength": 20 },
+        "defaultSymbol": { "type": "string", "maxLength": 32 },
+        "defaultOrderSize": { "type": "number" },
+        "defaultLeverage": { "type": "number" },
+        "orderType": { "type": "string", "maxLength": 20 },
+        "direction": { "type": "string", "maxLength": 10 },
+        "customStrategyId": { "type": "string", "maxLength": 128 },
+        "strategyName": { "type": "string", "maxLength": 80 },
+        "allowSymbolOverride": { "type": "boolean" },
+        "allowSizeOverride": { "type": "boolean" },
+        "secretHint": { "type": "string", "maxLength": 16 },
+        "secretHash": { "type": "string", "maxLength": 64 },
+        "stats": { "type": "object" },
+        "lastTriggeredAt": { "type": "string", "maxLength": 40 },
+        "lastAction": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["ownerId", "name", "enabled", "mode", "env", "defaultSymbol", "secretHash", "createdAt"]
+    },
+    "WebhookLog": {
+      "title": "Webhook Delivery Audit Log",
+      "description": "Redacted TradingView webhook delivery history and execution outcome.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "webhookId": { "type": "string", "maxLength": 64 },
+        "webhookName": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "maxLength": 20 },
+        "action": { "type": "string", "maxLength": 32 },
+        "symbol": { "type": "string", "maxLength": 32 },
+        "mode": { "type": "string", "maxLength": 10 },
+        "env": { "type": "string", "maxLength": 20 },
+        "size": { "type": "number" },
+        "price": { "type": "number" },
+        "exchangeOrderId": { "type": "string", "maxLength": 64 },
+        "message": { "type": "string", "maxLength": 240 },
+        "payloadPreview": { "type": "string", "maxLength": 400 },
+        "sourceIp": { "type": "string", "maxLength": 64 },
+        "direction": { "type": "string", "maxLength": 16 },
+        "httpStatus": { "type": "number" },
+        "latencyMs": { "type": "number" },
+        "receivedAt": { "type": "string", "maxLength": 40 },
+        "expireAt": { "type": "string", "format": "date-time", "description": "Firestore Timestamp (90-day TTL)." }
+      },
+      "required": ["ownerId", "webhookId", "status", "action", "receivedAt"]
+    },
+    "DeltaWebhook": {
+      "title": "Delta Exchange Trading Bot Webhook Destination",
+      "description": "Server-only outbound webhook URL and JSON template copied from Delta Exchange Trading Bot (never readable or writable from browser clients).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 80 },
+        "enabled": { "type": "boolean" },
+        "mode": { "type": "string", "maxLength": 10 },
+        "env": { "type": "string", "maxLength": 20 },
+        "webhookUrl": { "type": "string", "maxLength": 1024 },
+        "maskedUrl": { "type": "string", "maxLength": 128 },
+        "messageTemplate": { "type": "string", "maxLength": 4096 },
+        "strategyIdHint": { "type": "string", "maxLength": 24 },
+        "symbolFormat": { "type": "string", "maxLength": 24 },
+        "stats": { "type": "object" },
+        "lastSentAt": { "type": "string", "maxLength": 40 },
+        "lastResult": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["ownerId", "name", "enabled", "mode", "env", "webhookUrl", "messageTemplate", "createdAt"]
     }
   },
   "firestore": {
@@ -166,7 +248,7 @@
     },
     "/customStrategies/{strategyId}": {
       "schema": "CustomStrategy",
-      "description": "User-authored custom JavaScript strategy definitions."
+      "description": "User-authored Pine Script v5 and custom JavaScript strategy definitions."
     },
     "/backtests/{backtestId}": {
       "schema": "Backtest",
@@ -191,6 +273,18 @@
     "/controlStates/{stateId}": {
       "schema": "ControlState",
       "description": "Server-managed user kill switch, live-arm gate, and risk limits keyed by ownerId."
+    },
+    "/webhooks/{webhookId}": {
+      "schema": "Webhook",
+      "description": "Server-only TradingView webhook configurations and secret hashes (blocked from client SDK access)."
+    },
+    "/deltaWebhooks/{webhookId}": {
+      "schema": "DeltaWebhook",
+      "description": "Server-only outbound Delta Exchange Trading Bot webhook destinations (blocked from client SDK access)."
+    },
+    "/webhookLogs/{logId}": {
+      "schema": "WebhookLog",
+      "description": "Server-recorded redacted inbound and outbound webhook delivery audit logs readable by owner."
     }
   }
 }

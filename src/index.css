@@ -862,13 +862,15 @@ a:hover {
     z-index: 35;
     width: 100%;
     flex-direction: row;
-    justify-content: space-around;
+    justify-content: flex-start;
+    overflow-x: auto;
+    scrollbar-width: none;
     border-right: none;
     border-top: 1px solid var(--border);
     padding: 6px;
   }
   .nav-item {
-    flex: 1;
+    flex: 1 0 58px;
     padding: 7px 4px;
     flex-direction: column;
     gap: 2px;
@@ -999,4 +1001,152 @@ a:hover {
   flex-direction: column;
   gap: 7px;
 }
+
+/* Pine Studio Overlaid Syntax Highlighting */
+.code-editor-overlay {
+  position: relative;
+  min-width: 0;
+  min-height: 360px;
+  max-height: 480px;
+  overflow: hidden;
+}
+.code-highlight,
+.code-textarea.overlaid {
+  margin: 0;
+  padding: 12px;
+  width: 100%;
+  height: 100%;
+  min-height: 360px;
+  max-height: 480px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  tab-size: 4;
+  white-space: pre;
+  overflow: auto;
+  box-sizing: border-box;
+  border: none;
+}
+.code-highlight {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  color: #dbe4f0;
+  background: transparent;
+}
+.code-textarea.overlaid {
+  position: relative;
+  background: transparent;
+  color: transparent;
+  caret-color: #38bdf8;
+  resize: vertical;
+  z-index: 2;
+}
+.code-textarea.overlaid::selection {
+  background: rgba(56, 189, 248, 0.28);
+  color: transparent;
+}
+.tok-directive { color: #38bdf8; font-weight: 600; }
+.tok-comment { color: #64748b; font-style: italic; }
+.tok-string { color: #34d399; }
+.tok-number { color: #fbbf24; }
+.tok-keyword { color: #f472b6; font-weight: 600; }
+.tok-builtin { color: #60a5fa; }
+.tok-func { color: #22d3ee; }
+.tok-color { color: #fb923c; }
+.tok-op { color: #38bdf8; }
+
+.lang-toggle {
+  display: inline-flex;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 2px;
+  gap: 2px;
+}
+.lang-btn {
+  padding: 3px 9px;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+}
+.lang-btn[aria-pressed='true'],
+.lang-btn.active {
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+
+/* Copy Button & Webhook Helpers */
+.copy-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.copy-btn {
+  min-inline-size: 28px;
+  min-block-size: 26px;
+}
+.copy-btn[data-copied] {
+  color: var(--long);
+  border-color: rgba(16, 185, 129, 0.5);
+  background: var(--long-dim);
+}
+.copy-btn[data-failed] {
+  color: var(--short);
+  border-color: rgba(239, 68, 68, 0.5);
+}
+.copy-tip {
+  position: absolute;
+  inset-block-end: calc(100% + 5px);
+  inset-inline-end: 0;
+  padding: 2px 6px;
+  border-radius: 3px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 150ms ease;
+  z-index: 50;
+}
+.copy-btn[data-copied] + .copy-tip,
+.copy-btn[data-failed] + .copy-tip {
+  opacity: 1;
+}
+.copy-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.copy-row .input {
+  flex: 1;
+  min-width: 0;
+}
+.code-preview {
+  margin: 0;
+  padding: 9px 10px;
+  background: #080b10;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  color: #dbe4f0;
+  font-size: 11px;
+  line-height: 1.48;
+  overflow: auto;
+  max-height: 200px;
+  white-space: pre;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .copy-tip {
+    transition: none;
+  }
+}
+
 

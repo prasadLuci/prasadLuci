@@ -27,6 +27,32 @@ import {
   validateCustomCode,
   sanitizeCustomParams,
 } from './lib/customStrategyRunner.js';
+import {
+  PINE_TEMPLATES,
+  extractPineMetadata,
+} from './lib/pineScript.js';
+import {
+  MAX_WEBHOOKS_PER_USER,
+  generateWebhookId,
+  generateWebhookSecret,
+  hashWebhookSecret,
+  verifyWebhookSecret,
+  getSecretHint,
+  normalizeWebhookSymbol,
+  parseWebhookPayload,
+  buildPublicWebhookUrl,
+} from './lib/webhooks.js';
+import {
+  MAX_DELTA_WEBHOOKS_PER_USER,
+  getDefaultDeltaTemplate,
+  validateDeltaWebhookUrl,
+  maskDeltaWebhookUrl,
+  extractStrategyIdHint,
+  validateDeltaTemplate,
+  renderDeltaWebhookPayload,
+  redactOutboundPayload,
+  sendDeltaWebhookSignal,
+} from './lib/deltaWebhookBridge.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -592,6 +618,8 @@ async function fetchPublicCandles(symbol, resolution = '15m', limit = 200, envId
 
 // --- Auth Middleware ---
 
+let revocationLookupSkipUntilMs = 0;
+
 async function requireAuth(req, res, next) {
   if (!adminAuth || !adminDb) {
     return res.status(503).json({
@@ -606,21 +634,59 @@ async function requireAuth(req, res, next) {
   if (!token) {
     return res.status(401).json({ error: 'Empty authorization token.' });
   }
+  let decoded;
+  const checkRevoked = Date.now() >= revocationLookupSkipUntilMs;
   try {
-    const decoded = await adminAuth.verifyIdToken(token, true);
-    if (decoded.firebase?.sign_in_provider !== 'google.com') {
-      return res.status(403).json({ error: 'Only Google Sign-In accounts are permitted.' });
-    }
-    req.user = {
-      uid: decoded.uid,
-      email: decoded.email || null,
-      emailVerified: Boolean(decoded.email_verified),
-      name: decoded.name || null,
-    };
-    return next();
+    decoded = await adminAuth.verifyIdToken(token, checkRevoked);
   } catch (err) {
-    return res.status(401).json({ error: 'Invalid or expired session token. Please sign in again.' });
+    const code = err?.code || '';
+    const msg = String(err?.message || '');
+    const isRevocationLookupFailure =
+      checkRevoked && (
+        code === 'auth/insufficient-permission' ||
+        code === 'auth/internal-error' ||
+        code === 'auth/invalid-credential' ||
+        code === 'app/invalid-credential' ||
+        code === 'app/network-error' ||
+        code === 'auth/unavailable' ||
+        code === 'auth/project-not-found' ||
+        /insufficient.?permission|PERMISSION_DENIED|metadata|service.?account|credential|fetch.*user|getUser|identitytoolkit/i.test(msg)
+      );
+
+    if (isRevocationLookupFailure) {
+      revocationLookupSkipUntilMs = Date.now() + 15 * 60 * 1000;
+      console.warn('Auth revocation lookup unavailable for 15m; using cryptographic JWT verification:', code);
+      try {
+        decoded = await adminAuth.verifyIdToken(token, false);
+      } catch (innerErr) {
+        console.warn('Auth verifyIdToken(false) failed:', innerErr?.code || 'unknown');
+        return res.status(401).json({
+          error: 'Invalid or expired session token. Please sign in again.',
+          code: innerErr?.code || 'AUTH_INVALID',
+        });
+      }
+    } else {
+      console.warn(`Auth verifyIdToken(${checkRevoked}) failed:`, code || 'unknown');
+      const isRevoked = code === 'auth/id-token-revoked' || code === 'auth/user-disabled' || code === 'auth/user-not-found';
+      return res.status(401).json({
+        error: isRevoked
+          ? 'Your session was revoked or disabled. Please sign in again.'
+          : 'Invalid or expired session token. Please sign in again.',
+        code: code || 'AUTH_INVALID',
+      });
+    }
   }
+
+  if (decoded.firebase?.sign_in_provider !== 'google.com') {
+    return res.status(403).json({ error: 'Only Google Sign-In accounts are permitted.' });
+  }
+  req.user = {
+    uid: decoded.uid,
+    email: decoded.email || null,
+    emailVerified: Boolean(decoded.email_verified),
+    name: decoded.name || null,
+  };
+  return next();
 }
 
 // --- Vault & Control State Helpers ---
@@ -1639,7 +1705,7 @@ async function executeTradeOrder({
     throw makeValidationError(e.message);
   }
   const cleanReduceOnly = closeExistingPaper ? true : reduceOnly === true;
-  const cleanSource = source === 'bot' ? 'bot' : 'manual';
+  const cleanSource = source === 'bot' ? 'bot' : source === 'webhook' ? 'webhook' : 'manual';
   const cleanStrategyId = typeof strategyId === 'string' ? strategyId.slice(0, 128) : '';
 
   return withUserOrderLock(ownerId, async () => {
@@ -1967,6 +2033,22 @@ async function executeTradeOrder({
           throw err;
         }
       }
+      if (cleanSource === 'webhook' && cleanStrategyId) {
+        const whSnap = await adminDb.collection('webhooks').doc(cleanStrategyId).get();
+        const whData = whSnap.exists ? whSnap.data() : null;
+        if (
+          !whData ||
+          whData.ownerId !== ownerId ||
+          whData.enabled !== true ||
+          whData.mode !== 'live' ||
+          whData.env !== cleanEnv
+        ) {
+          const err = new Error('Webhook paused, deleted, or modified before live order submission.');
+          err.statusCode = 403;
+          err.code = 'WEBHOOK_DISABLED';
+          throw err;
+        }
+      }
     };
 
     const client = new DeltaClient({ env: cleanEnv, apiKey: creds.apiKey, apiSecret: creds.apiSecret });
@@ -2031,7 +2113,9 @@ async function executeTradeOrder({
       executedAt: new Date().toISOString(),
     };
     const tradeRef = await adminDb.collection('trades').add(tradeDoc);
-    if (cleanSource === 'bot' && cleanStrategyId) setLastBotOrderMs(`${ownerId}:${cleanStrategyId}`, Date.now());
+    if ((cleanSource === 'bot' || cleanSource === 'webhook') && !cleanReduceOnly && cleanStrategyId) {
+      setLastBotOrderMs(`${ownerId}:${cleanStrategyId}`, Date.now());
+    }
     return { trade: { id: tradeRef.id, ...tradeDoc }, exchangeOrder: orderRes };
   });
 }
@@ -2152,6 +2236,7 @@ app.post('/api/strategies', requireAuth, async (req, res) => {
       name,
       strategyType = 'ema_cross',
       customStrategyId = '',
+      deltaWebhookId = '',
       symbol = 'BTCUSD',
       env,
       timeframe = '15m',
@@ -2174,11 +2259,11 @@ app.post('/api/strategies', requireAuth, async (req, res) => {
     if (!cleanSym) {
       return res.status(400).json({ error: 'Invalid trading symbol format.' });
     }
-    if (mode !== 'paper' && mode !== 'live') {
-      return res.status(400).json({ error: 'Mode must be "paper" or "live".' });
+    if (mode !== 'paper' && mode !== 'live' && mode !== 'webhook') {
+      return res.status(400).json({ error: 'Mode must be "paper", "webhook", or "live".' });
     }
     const cleanMode = mode;
-    const cleanEnv = parseStrictEnv(env, cleanMode === 'paper' ? 'india_prod' : null);
+    const cleanEnv = parseStrictEnv(env, cleanMode === 'live' ? null : 'india_prod');
     if (!cleanEnv) {
       return res.status(400).json({ error: 'Explicit valid environment is required.' });
     }
@@ -2208,6 +2293,19 @@ app.post('/api/strategies', requireAuth, async (req, res) => {
     }
     const cleanOrderSize = numOrderSize;
     const cleanLeverage = numLeverage;
+
+    let linkedDeltaWebhookId = '';
+    if (cleanMode === 'webhook') {
+      const wid = typeof deltaWebhookId === 'string' ? deltaWebhookId.trim() : '';
+      if (!/^[a-zA-Z0-9_-]{8,64}$/.test(wid)) {
+        return res.status(400).json({ error: 'Select a saved Delta Exchange Trading Bot webhook link first.' });
+      }
+      const dwSnap = await adminDb.collection('deltaWebhooks').doc(wid).get();
+      if (!dwSnap.exists || dwSnap.data().ownerId !== req.user.uid) {
+        return res.status(404).json({ error: 'Delta Exchange webhook link not found.' });
+      }
+      linkedDeltaWebhookId = wid;
+    }
 
     let resolvedType = strategyType;
     let resolvedName = '';
@@ -2253,6 +2351,7 @@ app.post('/api/strategies', requireAuth, async (req, res) => {
       name: (name !== undefined ? name : `${cleanSym} ${resolvedName}`).trim().slice(0, 80),
       strategyType: resolvedType,
       ...(linkedCustomId ? { customStrategyId: linkedCustomId } : {}),
+      ...(linkedDeltaWebhookId ? { deltaWebhookId: linkedDeltaWebhookId } : {}),
       symbol: cleanSym,
       env: cleanEnv,
       timeframe,
@@ -2263,8 +2362,13 @@ app.post('/api/strategies', requireAuth, async (req, res) => {
       direction: cleanDirection,
       params: cleanParams,
       stats: { signals: 0, trades: 0, errors: 0 },
-      lastSignal: startImmediately ? 'Armed — awaiting next closed candle signal' : 'Paused — ready to start',
+      lastSignal: startImmediately
+        ? cleanMode === 'webhook'
+          ? 'Armed (Delta Webhook Bot) — awaiting next closed candle signal'
+          : 'Armed — awaiting next closed candle signal'
+        : 'Paused — ready to start',
       lastSignalBarTime: 0,
+      lastBotSide: '',
       lastEvaluatedAt: now,
       createdAt: now,
       updatedAt: now,
@@ -2272,11 +2376,18 @@ app.post('/api/strategies', requireAuth, async (req, res) => {
 
     const ctrlRef = adminDb.collection('controlStates').doc(req.user.uid);
     const csRef = linkedCustomId ? adminDb.collection('customStrategies').doc(linkedCustomId) : null;
+    const dwRef = linkedDeltaWebhookId ? adminDb.collection('deltaWebhooks').doc(linkedDeltaWebhookId) : null;
     const ref = await adminDb.runTransaction(async (tx) => {
       if (csRef) {
         const csTxSnap = await tx.get(csRef);
         if (!csTxSnap.exists || csTxSnap.data().ownerId !== req.user.uid) {
           throw makeValidationError('Custom strategy not found or not owned by you.', 404);
+        }
+      }
+      if (dwRef) {
+        const dwTxSnap = await tx.get(dwRef);
+        if (!dwTxSnap.exists || dwTxSnap.data().ownerId !== req.user.uid) {
+          throw makeValidationError('Delta Exchange webhook link not found.', 404);
         }
       }
       if (startImmediately) {
@@ -2343,8 +2454,8 @@ app.patch('/api/strategies/:id', requireAuth, async (req, res) => {
     if (req.body.status !== undefined && (typeof req.body.status !== 'string' || !['running', 'paused', 'stopped'].includes(req.body.status))) {
       return res.status(400).json({ error: 'status must be "running", "paused", or "stopped".' });
     }
-    if (req.body.mode !== undefined && (typeof req.body.mode !== 'string' || !['paper', 'live'].includes(req.body.mode))) {
-      return res.status(400).json({ error: 'mode must be "paper" or "live".' });
+    if (req.body.mode !== undefined && (typeof req.body.mode !== 'string' || !['paper', 'webhook', 'live'].includes(req.body.mode))) {
+      return res.status(400).json({ error: 'mode must be "paper", "webhook", or "live".' });
     }
     if (req.body.params !== undefined && !isPlainObject(req.body.params)) {
       return res.status(400).json({ error: 'params must be a JSON object.' });
@@ -2364,6 +2475,23 @@ app.patch('/api/strategies/:id', requireAuth, async (req, res) => {
         return res.status(400).json({ error: `Arm LIVE mode for ${getEnvironment(preData.env).label} and verify API keys before running a live strategy.` });
       }
     }
+    let requestedDwId;
+    if (req.body.deltaWebhookId !== undefined) {
+      if (typeof req.body.deltaWebhookId !== 'string') {
+        return res.status(400).json({ error: 'deltaWebhookId must be a string.' });
+      }
+      const trimmedDw = req.body.deltaWebhookId.trim();
+      if (trimmedDw && !/^[a-zA-Z0-9_-]{8,64}$/.test(trimmedDw)) {
+        return res.status(400).json({ error: 'Invalid deltaWebhookId format.' });
+      }
+      requestedDwId = trimmedDw;
+    }
+    const effectiveDwId = targetModePre === 'webhook'
+      ? (requestedDwId !== undefined ? requestedDwId : (preData.deltaWebhookId || ''))
+      : '';
+    if (targetModePre === 'webhook' && !effectiveDwId) {
+      return res.status(400).json({ error: 'A valid Delta Exchange webhook link is required for webhook bots.' });
+    }
 
     const updated = await adminDb.runTransaction(async (tx) => {
       const snap = await tx.get(ref);
@@ -2378,6 +2506,19 @@ app.patch('/api/strategies/:id', requireAuth, async (req, res) => {
 
       const targetStatus = updates.status || existing.status;
       const targetMode = updates.mode || existing.mode;
+      if (targetMode === 'webhook') {
+        const nextDwId = requestedDwId !== undefined ? requestedDwId : (existing.deltaWebhookId || '');
+        if (!nextDwId || !/^[a-zA-Z0-9_-]{8,64}$/.test(nextDwId)) {
+          throw makeValidationError('A valid Delta Exchange webhook link is required for webhook bots.', 400);
+        }
+        const dwSnap = await tx.get(adminDb.collection('deltaWebhooks').doc(nextDwId));
+        if (!dwSnap.exists || dwSnap.data().ownerId !== req.user.uid) {
+          throw makeValidationError('Linked Delta Exchange webhook not found.', 404);
+        }
+        updates.deltaWebhookId = nextDwId;
+      } else if (existing.deltaWebhookId || requestedDwId !== undefined) {
+        updates.deltaWebhookId = '';
+      }
       if (targetStatus === 'running') {
         const ctrlSnap = await tx.get(ctrlRef);
         const ctrlRaw = ctrlSnap.exists ? ctrlSnap.data() : null;
@@ -2542,7 +2683,22 @@ app.delete('/api/backtests/:id', requireAuth, async (req, res) => {
 // --- Custom Code Strategies (Sandboxed IDE + Saved Library) ---
 
 app.get('/api/custom-strategies/templates', (req, res) => {
-  res.json({ templates: CUSTOM_CODE_TEMPLATES });
+  res.json({ templates: CUSTOM_CODE_TEMPLATES, pineTemplates: PINE_TEMPLATES });
+});
+
+app.post('/api/custom-strategies/pine-inspect', (req, res) => {
+  const ip = req.ip || 'anon';
+  if (!checkPublicRateLimit(`pine_inspect:${ip}`, 60, 60_000)) {
+    return res.status(429).json({ error: 'Rate limit exceeded.' });
+  }
+  if (!isPlainObject(req.body) || typeof req.body.code !== 'string') {
+    return res.status(400).json({ error: 'Provide Pine Script code as a string.' });
+  }
+  if (Buffer.byteLength(req.body.code, 'utf8') > 16 * 1024) {
+    return res.status(400).json({ error: 'Pine Script exceeds 16 KB limit.' });
+  }
+  const meta = extractPineMetadata(req.body.code);
+  res.json({ ok: true, meta });
 });
 
 app.post('/api/custom-strategies/test', requireAuth, async (req, res) => {
@@ -2553,7 +2709,8 @@ app.post('/api/custom-strategies/test', requireAuth, async (req, res) => {
     if (!isPlainObject(req.body)) {
       return res.status(400).json({ error: 'Request body must be a JSON object.' });
     }
-    const { code = '', name = 'Custom Strategy' } = req.body;
+    const { code = '', name = 'Custom Strategy', language = 'javascript' } = req.body;
+    const cleanLanguage = language === 'pinescript' ? 'pinescript' : 'javascript';
     if (name !== undefined && typeof name !== 'string') {
       return res.status(400).json({ error: 'Custom strategy name must be a string.' });
     }
@@ -2563,6 +2720,7 @@ app.post('/api/custom-strategies/test', requireAuth, async (req, res) => {
     try {
       evalResult = await runCustomStrategyCode({
         code,
+        language: cleanLanguage,
         candles: candlePack.candles,
         params: opts.params,
         timeoutMs: 1200,
@@ -2577,7 +2735,7 @@ app.post('/api/custom-strategies/test', requireAuth, async (req, res) => {
       bt = runBacktest({
         candles: candlePack.candles,
         strategyType: 'custom_code',
-        customName: name.trim() ? name.trim().slice(0, 80) : 'Custom Strategy',
+        customName: name.trim() ? name.trim().slice(0, 80) : (evalResult.pineMeta?.title || 'Custom Strategy'),
         params: evalResult.params,
         precomputedEval: evalResult,
         initialCapital: opts.initialCapital,
@@ -2594,6 +2752,9 @@ app.post('/api/custom-strategies/test', requireAuth, async (req, res) => {
     res.json({
       ok: true,
       ...bt,
+      language: cleanLanguage,
+      pineMeta: evalResult.pineMeta || null,
+      warnings: evalResult.warnings || [],
       symbol: candlePack.symbol,
       timeframe: candlePack.resolution,
       env: opts.env,
@@ -2635,6 +2796,7 @@ app.post('/api/custom-strategies', requireAuth, async (req, res) => {
     const {
       name = 'My Custom Strategy',
       description = '',
+      language = 'javascript',
       code = '',
       defaultTimeframe = '15m',
       params = {},
@@ -2646,6 +2808,9 @@ app.post('/api/custom-strategies', requireAuth, async (req, res) => {
     if (description !== undefined && typeof description !== 'string') {
       return res.status(400).json({ error: 'Custom strategy description must be a string.' });
     }
+    if (language !== undefined && language !== 'javascript' && language !== 'pinescript') {
+      return res.status(400).json({ error: 'language must be "pinescript" or "javascript".' });
+    }
     if (defaultTimeframe !== undefined && !isValidResolution(defaultTimeframe)) {
       return res.status(400).json({ error: 'Invalid defaultTimeframe value.' });
     }
@@ -2653,6 +2818,7 @@ app.post('/api/custom-strategies', requireAuth, async (req, res) => {
       return res.status(400).json({ error: 'params must be a JSON object.' });
     }
     const cleanName = name.trim().slice(0, 80);
+    const cleanLanguage = language === 'pinescript' ? 'pinescript' : 'javascript';
     let cleanCode;
     try {
       cleanCode = validateCustomCode(code);
@@ -2665,6 +2831,7 @@ app.post('/api/custom-strategies', requireAuth, async (req, res) => {
       ownerId: req.user.uid,
       name: cleanName,
       description: typeof description === 'string' ? description.trim().slice(0, 240) : '',
+      language: cleanLanguage,
       code: cleanCode,
       defaultTimeframe: defaultTimeframe !== undefined ? defaultTimeframe : '15m',
       params: cleanParams,
@@ -2713,6 +2880,12 @@ app.patch('/api/custom-strategies/:id', requireAuth, async (req, res) => {
         return res.status(400).json({ error: 'Custom strategy description must be a string.' });
       }
       updates.description = req.body.description.trim().slice(0, 240);
+    }
+    if (req.body.language !== undefined) {
+      if (req.body.language !== 'javascript' && req.body.language !== 'pinescript') {
+        return res.status(400).json({ error: 'language must be "pinescript" or "javascript".' });
+      }
+      updates.language = req.body.language;
     }
     if (req.body.code !== undefined) {
       try {
@@ -2783,6 +2956,1084 @@ app.delete('/api/custom-strategies/:id', requireAuth, async (req, res) => {
     res.json({ ok: true, pausedBots });
   } catch (err) {
     return handleRouteError(res, err, 'custom-strategies/delete');
+  }
+});
+
+// --- TradingView / Pine Script Webhooks ---
+
+const MAX_REPLAY_KEYS = 2000;
+const webhookReplayCache = new Map(); // key -> timestampMs (10-minute dedupe window)
+function checkAndRecordReplayKey(key) {
+  const now = Date.now();
+  const prev = webhookReplayCache.get(key);
+  if (prev && now - prev < 10 * 60 * 1000) return true; // duplicate!
+  if (webhookReplayCache.has(key)) webhookReplayCache.delete(key);
+  webhookReplayCache.set(key, now);
+  while (webhookReplayCache.size > MAX_REPLAY_KEYS) {
+    webhookReplayCache.delete(webhookReplayCache.keys().next().value);
+  }
+  return false;
+}
+
+async function recordWebhookLog(ownerId, fields) {
+  if (!adminDb || !ownerId) return null;
+  const now = new Date().toISOString();
+  const expireAt = new Date(Date.now() + 90 * 24 * 60 * 60 * 1000);
+  const docData = {
+    ownerId,
+    webhookId: String(fields.webhookId || '').slice(0, 64),
+    webhookName: String(fields.webhookName || '').slice(0, 80),
+    status: String(fields.status || 'ignored').slice(0, 20),
+    action: String(fields.action || 'unknown').slice(0, 32),
+    symbol: String(fields.symbol || '').slice(0, 32),
+    mode: fields.mode === 'live' ? 'live' : 'paper',
+    env: String(fields.env || 'india_prod').slice(0, 20),
+    size: Number.isFinite(Number(fields.size)) ? Number(fields.size) : 0,
+    price: Number.isFinite(Number(fields.price)) ? Number(fields.price) : 0,
+    exchangeOrderId: String(fields.exchangeOrderId || '').slice(0, 64),
+    message: String(fields.message || '').slice(0, 240),
+    payloadPreview: String(fields.payloadPreview || '').slice(0, 400),
+    sourceIp: String(fields.sourceIp || '').slice(0, 64),
+    direction: fields.direction === 'outbound' ? 'outbound' : 'inbound',
+    ...(Number.isFinite(Number(fields.httpStatus)) ? { httpStatus: Number(fields.httpStatus) } : {}),
+    ...(Number.isFinite(Number(fields.latencyMs)) ? { latencyMs: Number(fields.latencyMs) } : {}),
+    receivedAt: now,
+    expireAt,
+  };
+  try {
+    const ref = await adminDb.collection('webhookLogs').add(docData);
+    pruneOldUserDocs('webhookLogs', ownerId, 'receivedAt', 200).catch(() => {});
+    return { id: ref.id, ...docData };
+  } catch (err) {
+    console.warn('Webhook log write warning:', err.message);
+    return null;
+  }
+}
+
+async function resolveOperatorUserIfNeeded(ownerId, mode) {
+  if (mode !== 'live' || !ENV_OPERATOR_KEY || !ENV_OPERATOR_EMAIL || !adminAuth) return null;
+  try {
+    const uRec = await adminAuth.getUser(ownerId);
+    if (!uRec.disabled) {
+      return { uid: uRec.uid, email: uRec.email || null, emailVerified: Boolean(uRec.emailVerified) };
+    }
+  } catch {}
+  return null;
+}
+
+async function executeLiveClosePosition({ ownerId, user = null, env, symbol, source, strategyId, reason, clientOrderIdOverride = null }) {
+  const creds = await getStoredCredentials(ownerId, env, user);
+  if (!creds?.verified) {
+    throw makeValidationError(`No verified Delta Exchange API key connected for ${getEnvironment(env).label}.`, 400, 'NO_VERIFIED_KEY');
+  }
+  const client = new DeltaClient({ env, apiKey: creds.apiKey, apiSecret: creds.apiSecret });
+  const positions = await client.getPositions();
+  if (!Array.isArray(positions)) {
+    throw new Error('Delta Exchange returned an unexpected positions payload.');
+  }
+  const target = positions.find((p) => {
+    const pSym = String(p.product_symbol || p.symbol || '').toUpperCase();
+    return pSym === symbol && Number(p.size || 0) !== 0;
+  });
+  if (!target) {
+    return { closed: false, message: `No open live position found for ${symbol}.` };
+  }
+  const rawSize = Number(target.size || 0);
+  const closeSide = rawSize > 0 ? 'sell' : 'buy';
+  const closeSize = Math.max(1, Math.round(Math.abs(rawSize)));
+  const res = await executeTradeOrder({
+    ownerId,
+    user,
+    mode: 'live',
+    env,
+    symbol,
+    side: closeSide,
+    orderType: 'market_order',
+    size: closeSize,
+    leverage: 1,
+    reduceOnly: true,
+    source,
+    strategyId,
+    reason,
+    clientOrderIdOverride,
+  });
+  return { closed: true, trade: res.trade, message: `Submitted reduce-only ${closeSide.toUpperCase()} ${closeSize} ${symbol} to close live position.` };
+}
+
+function sanitizeWebhookForClient(docId, data, req) {
+  return {
+    id: docId,
+    name: data.name || 'Webhook',
+    enabled: Boolean(data.enabled),
+    mode: data.mode === 'live' ? 'live' : 'paper',
+    env: data.env || 'india_prod',
+    defaultSymbol: data.defaultSymbol || 'BTCUSD',
+    defaultOrderSize: Number(data.defaultOrderSize || 1),
+    defaultLeverage: Number(data.defaultLeverage || 5),
+    orderType: data.orderType || 'market_order',
+    direction: data.direction || 'both',
+    customStrategyId: data.customStrategyId || '',
+    strategyName: data.strategyName || '',
+    allowSymbolOverride: Boolean(data.allowSymbolOverride),
+    allowSizeOverride: Boolean(data.allowSizeOverride),
+    secretHint: data.secretHint || '••••',
+    stats: data.stats || { received: 0, executed: 0, rejected: 0, errors: 0 },
+    lastTriggeredAt: data.lastTriggeredAt || null,
+    lastAction: data.lastAction || '',
+    createdAt: data.createdAt || '',
+    updatedAt: data.updatedAt || '',
+    webhookUrl: buildPublicWebhookUrl(req, docId),
+  };
+}
+
+app.get('/api/webhooks', requireAuth, async (req, res) => {
+  try {
+    if (!checkRateLimit(`wh_list:${req.user.uid}`, 60, 60_000)) {
+      return res.status(429).json({ error: 'Rate limit exceeded.' });
+    }
+    const snap = await adminDb.collection('webhooks').where('ownerId', '==', req.user.uid).limit(MAX_WEBHOOKS_PER_USER + 5).get();
+    const list = snap.docs
+      .map((d) => sanitizeWebhookForClient(d.id, d.data(), req))
+      .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+    res.json({ webhooks: list, baseWebhookUrl: buildPublicWebhookUrl(req, '<WEBHOOK_ID>') });
+  } catch (err) {
+    return safeServerError(res, err, 'webhooks/list');
+  }
+});
+
+app.get('/api/webhooks/logs', requireAuth, async (req, res) => {
+  try {
+    if (!checkRateLimit(`wh_logs:${req.user.uid}`, 60, 60_000)) {
+      return res.status(429).json({ error: 'Rate limit exceeded.' });
+    }
+    const snap = await adminDb
+      .collection('webhookLogs')
+      .where('ownerId', '==', req.user.uid)
+      .orderBy('receivedAt', 'desc')
+      .limit(60)
+      .get();
+    const logs = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    res.json({ logs });
+  } catch (err) {
+    return safeServerError(res, err, 'webhooks/logs');
+  }
+});
+
+app.post('/api/webhooks', requireAuth, async (req, res) => {
+  try {
+    if (!checkRateLimit(`wh_create:${req.user.uid}`, 12, 60_000)) {
+      return res.status(429).json({ error: 'Rate limit exceeded for creating webhooks.' });
+    }
+    if (!isPlainObject(req.body)) {
+      return res.status(400).json({ error: 'Request body must be a JSON object.' });
+    }
+    const {
+      name = 'TradingView Alert Webhook',
+      mode = 'paper',
+      env = 'india_prod',
+      defaultSymbol = 'BTCUSD',
+      defaultOrderSize = 1,
+      defaultLeverage = 5,
+      direction = 'both',
+      allowSymbolOverride = false,
+      allowSizeOverride = false,
+      customStrategyId = '',
+    } = req.body;
+
+    if (typeof name !== 'string' || !name.trim()) {
+      return res.status(400).json({ error: 'Webhook name must be a non-empty string.' });
+    }
+    const cleanMode = mode === 'live' ? 'live' : mode === 'paper' ? 'paper' : null;
+    if (!cleanMode) {
+      return res.status(400).json({ error: 'Mode must be "paper" or "live".' });
+    }
+    const cleanEnv = parseStrictEnv(env, cleanMode === 'paper' ? 'india_prod' : null);
+    if (!cleanEnv) {
+      return res.status(400).json({ error: 'Invalid Delta Exchange environment.' });
+    }
+    const cleanSym = normalizeWebhookSymbol(defaultSymbol);
+    if (!cleanSym) {
+      return res.status(400).json({ error: 'Invalid default symbol.' });
+    }
+    const cleanSize = parseBoundedNumber(defaultOrderSize, { label: 'Default order size', fallback: 1, min: 1, max: 100000, integer: true });
+    const cleanLev = parseBoundedNumber(defaultLeverage, { label: 'Default leverage', fallback: 5, min: 1, max: 100, integer: true });
+    const cleanDir = parseStrictDirection(direction, null);
+    if (!cleanDir) {
+      return res.status(400).json({ error: 'Direction must be "both", "long", or "short".' });
+    }
+
+    let linkedCustomId = '';
+    let linkedStrategyName = '';
+    if (customStrategyId) {
+      if (typeof customStrategyId !== 'string' || !isValidDocId(customStrategyId)) {
+        return res.status(400).json({ error: 'Invalid linked strategy ID.' });
+      }
+      const csSnap = await adminDb.collection('customStrategies').doc(customStrategyId).get();
+      if (!csSnap.exists || csSnap.data().ownerId !== req.user.uid) {
+        return res.status(404).json({ error: 'Linked strategy not found.' });
+      }
+      linkedCustomId = customStrategyId;
+      linkedStrategyName = String(csSnap.data().name || '').slice(0, 80);
+    }
+
+    const webhookId = generateWebhookId();
+    const secret = generateWebhookSecret();
+    const now = new Date().toISOString();
+    const docData = {
+      ownerId: req.user.uid,
+      name: name.trim().slice(0, 80),
+      enabled: true,
+      mode: cleanMode,
+      env: cleanEnv,
+      defaultSymbol: cleanSym,
+      defaultOrderSize: cleanSize,
+      defaultLeverage: cleanLev,
+      orderType: 'market_order',
+      direction: cleanDir,
+      customStrategyId: linkedCustomId,
+      strategyName: linkedStrategyName,
+      allowSymbolOverride: allowSymbolOverride === true,
+      allowSizeOverride: allowSizeOverride === true,
+      secretHint: getSecretHint(secret),
+      secretHash: hashWebhookSecret(secret),
+      stats: { received: 0, executed: 0, rejected: 0, errors: 0 },
+      lastTriggeredAt: null,
+      lastAction: 'Ready — awaiting TradingView alerts',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    await adminDb.runTransaction(async (tx) => {
+      const qSnap = await tx.get(adminDb.collection('webhooks').where('ownerId', '==', req.user.uid).limit(MAX_WEBHOOKS_PER_USER + 1));
+      if (qSnap.size >= MAX_WEBHOOKS_PER_USER) {
+        throw makeValidationError(`Webhook limit reached (${MAX_WEBHOOKS_PER_USER}). Delete unused webhooks first.`, 400);
+      }
+      tx.set(adminDb.collection('webhooks').doc(webhookId), docData);
+    });
+
+    res.json({
+      ok: true,
+      webhook: sanitizeWebhookForClient(webhookId, docData, req),
+      secret, // Returned ONCE on creation only!
+    });
+  } catch (err) {
+    return handleRouteError(res, err, 'webhooks/create');
+  }
+});
+
+app.patch('/api/webhooks/:id', requireAuth, async (req, res) => {
+  try {
+    if (!checkRateLimit(`wh_upd:${req.user.uid}`, 30, 60_000)) {
+      return res.status(429).json({ error: 'Rate limit exceeded.' });
+    }
+    const id = req.params.id;
+    if (!/^[a-zA-Z0-9_-]{8,64}$/.test(id)) {
+      return res.status(400).json({ error: 'Invalid webhook ID.' });
+    }
+    if (!isPlainObject(req.body)) {
+      return res.status(400).json({ error: 'Request body must be a JSON object.' });
+    }
+
+    const updates = { updatedAt: new Date().toISOString() };
+    if (req.body.name !== undefined) {
+      if (typeof req.body.name !== 'string' || !req.body.name.trim()) {
+        return res.status(400).json({ error: 'Name must be a non-empty string.' });
+      }
+      updates.name = req.body.name.trim().slice(0, 80);
+    }
+    if (req.body.enabled !== undefined) {
+      if (typeof req.body.enabled !== 'boolean') {
+        return res.status(400).json({ error: 'enabled must be a boolean.' });
+      }
+      updates.enabled = req.body.enabled;
+    }
+    if (req.body.mode !== undefined) {
+      if (req.body.mode !== 'paper' && req.body.mode !== 'live') {
+        return res.status(400).json({ error: 'mode must be "paper" or "live".' });
+      }
+      updates.mode = req.body.mode;
+    }
+    if (req.body.env !== undefined) {
+      const cleanEnv = parseStrictEnv(req.body.env, null);
+      if (!cleanEnv) return res.status(400).json({ error: 'Invalid environment.' });
+      updates.env = cleanEnv;
+    }
+    if (req.body.defaultSymbol !== undefined) {
+      const cleanSym = normalizeWebhookSymbol(String(req.body.defaultSymbol));
+      if (!cleanSym) return res.status(400).json({ error: 'Invalid symbol.' });
+      updates.defaultSymbol = cleanSym;
+    }
+    if (req.body.defaultOrderSize !== undefined) {
+      updates.defaultOrderSize = parseBoundedNumber(req.body.defaultOrderSize, { label: 'Default order size', fallback: 1, min: 1, max: 100000, integer: true });
+    }
+    if (req.body.defaultLeverage !== undefined) {
+      updates.defaultLeverage = parseBoundedNumber(req.body.defaultLeverage, { label: 'Default leverage', fallback: 5, min: 1, max: 100, integer: true });
+    }
+    if (req.body.direction !== undefined) {
+      const cleanDir = parseStrictDirection(req.body.direction, null);
+      if (!cleanDir) return res.status(400).json({ error: 'Invalid direction.' });
+      updates.direction = cleanDir;
+    }
+    if (req.body.allowSymbolOverride !== undefined) updates.allowSymbolOverride = req.body.allowSymbolOverride === true;
+    if (req.body.allowSizeOverride !== undefined) updates.allowSizeOverride = req.body.allowSizeOverride === true;
+
+    const ref = adminDb.collection('webhooks').doc(id);
+    const updated = await adminDb.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists || snap.data().ownerId !== req.user.uid) {
+        throw makeValidationError('Webhook not found.', 404);
+      }
+      tx.update(ref, updates);
+      return { ...snap.data(), ...updates };
+    });
+
+    res.json({ ok: true, webhook: sanitizeWebhookForClient(id, updated, req) });
+  } catch (err) {
+    return handleRouteError(res, err, 'webhooks/update');
+  }
+});
+
+app.post('/api/webhooks/:id/rotate-secret', requireAuth, async (req, res) => {
+  try {
+    if (!checkRateLimit(`wh_rot:${req.user.uid}`, 10, 60_000)) {
+      return res.status(429).json({ error: 'Rate limit exceeded.' });
+    }
+    const id = req.params.id;
+    if (!/^[a-zA-Z0-9_-]{8,64}$/.test(id)) {
+      return res.status(400).json({ error: 'Invalid webhook ID.' });
+    }
+    const secret = generateWebhookSecret();
+    const updates = {
+      secretHint: getSecretHint(secret),
+      secretHash: hashWebhookSecret(secret),
+      updatedAt: new Date().toISOString(),
+    };
+    const ref = adminDb.collection('webhooks').doc(id);
+    const updated = await adminDb.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists || snap.data().ownerId !== req.user.uid) {
+        throw makeValidationError('Webhook not found.', 404);
+      }
+      tx.update(ref, updates);
+      return { ...snap.data(), ...updates };
+    });
+    res.json({ ok: true, webhook: sanitizeWebhookForClient(id, updated, req), secret });
+  } catch (err) {
+    return handleRouteError(res, err, 'webhooks/rotate');
+  }
+});
+
+app.delete('/api/webhooks/:id', requireAuth, async (req, res) => {
+  try {
+    if (!checkRateLimit(`wh_del:${req.user.uid}`, 20, 60_000)) {
+      return res.status(429).json({ error: 'Rate limit exceeded.' });
+    }
+    const id = req.params.id;
+    if (!/^[a-zA-Z0-9_-]{8,64}$/.test(id)) {
+      return res.status(400).json({ error: 'Invalid webhook ID.' });
+    }
+    const ref = adminDb.collection('webhooks').doc(id);
+    await adminDb.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists || snap.data().ownerId !== req.user.uid) {
+        throw makeValidationError('Webhook not found.', 404);
+      }
+      tx.delete(ref);
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    return handleRouteError(res, err, 'webhooks/delete');
+  }
+});
+
+async function dispatchWebhookTrade({ webhookId, wh, parsed, sourceIp, dryRun = false }) {
+  const ownerId = wh.ownerId;
+  const now = new Date().toISOString();
+  const whRef = adminDb.collection('webhooks').doc(webhookId);
+
+  if (!parsed.intent) {
+    const msg = `Unrecognized action "${parsed.rawAction}". Use buy, sell, long, short, or close.`;
+    await recordWebhookLog(ownerId, {
+      webhookId, webhookName: wh.name, status: 'rejected', action: parsed.rawAction,
+      symbol: parsed.symbol, mode: wh.mode, env: wh.env, message: msg,
+      payloadPreview: parsed.payloadPreview, sourceIp,
+    });
+    await whRef.update({ 'stats.received': FieldValue.increment(1), 'stats.rejected': FieldValue.increment(1), lastTriggeredAt: now, lastAction: `Rejected: ${msg}`.slice(0, 120) }).catch(() => {});
+    return { statusCode: 400, body: { ok: false, status: 'rejected', error: msg } };
+  }
+
+  // Direction filter check (close always allowed)
+  if (parsed.intent !== 'close') {
+    if ((wh.direction === 'long' && parsed.intent === 'sell') || (wh.direction === 'short' && parsed.intent === 'buy')) {
+      const msg = `Ignored ${parsed.intent.toUpperCase()} — webhook is configured for ${wh.direction}-only.`;
+      await recordWebhookLog(ownerId, {
+        webhookId, webhookName: wh.name, status: 'ignored', action: parsed.intent,
+        symbol: parsed.symbol, mode: wh.mode, env: wh.env, size: parsed.size, message: msg,
+        payloadPreview: parsed.payloadPreview, sourceIp,
+      });
+      await whRef.update({ 'stats.received': FieldValue.increment(1), lastTriggeredAt: now, lastAction: msg.slice(0, 120) }).catch(() => {});
+      return { statusCode: 200, body: { ok: true, status: 'ignored', message: msg } };
+    }
+  }
+
+  // Optional idempotency dedupe for TradingView retries
+  if (!dryRun && parsed.alertKey) {
+    const replayKey = `${webhookId}:${parsed.alertKey}:${parsed.intent}:${parsed.symbol}`;
+    if (checkAndRecordReplayKey(replayKey)) {
+      const msg = 'Duplicate webhook alert ignored (idempotency window).';
+      await recordWebhookLog(ownerId, {
+        webhookId, webhookName: wh.name, status: 'ignored', action: parsed.intent,
+        symbol: parsed.symbol, mode: wh.mode, env: wh.env, message: msg,
+        payloadPreview: parsed.payloadPreview, sourceIp,
+      });
+      return { statusCode: 200, body: { ok: true, status: 'ignored', duplicate: true, message: msg } };
+    }
+  }
+
+  if (dryRun) {
+    const ctrl = await getControlState(ownerId);
+    const liveReady = wh.mode !== 'live' || (isEnvArmed(ctrl, wh.env) && !ctrl.killSwitchActive);
+    const msg = `Dry-run validated: ${parsed.intent.toUpperCase()} ${parsed.size} ${parsed.symbol} @ ${wh.mode.toUpperCase()} (${wh.env})${wh.mode === 'live' && !liveReady ? ' — LIVE mode currently disarmed or halted' : ''}`;
+    await recordWebhookLog(ownerId, {
+      webhookId, webhookName: wh.name, status: 'ignored', action: `dryrun_${parsed.intent}`,
+      symbol: parsed.symbol, mode: wh.mode, env: wh.env, size: parsed.size, price: parsed.hintPrice || 0,
+      message: msg, payloadPreview: parsed.payloadPreview, sourceIp,
+    });
+    return { statusCode: 200, body: { ok: true, dryRun: true, intent: parsed.intent, symbol: parsed.symbol, size: parsed.size, leverage: parsed.leverage, mode: wh.mode, env: wh.env, message: msg } };
+  }
+
+  const webhookUser = await resolveOperatorUserIfNeeded(ownerId, wh.mode);
+  const deterministicCid = parsed.alertKey
+    ? `wh_${crypto.createHash('sha256').update(`${webhookId}:${parsed.alertKey}:${parsed.intent}`).digest('hex').slice(0, 24)}`
+    : null;
+  const orderReason = `[Webhook: ${wh.name}] ${parsed.comment || `${parsed.intent.toUpperCase()} signal`}`.slice(0, 240);
+
+  try {
+    let tradeResult;
+    if (parsed.intent === 'close') {
+      if (wh.mode === 'paper') {
+        const resPaper = await executeTradeOrder({
+          ownerId,
+          user: webhookUser,
+          mode: 'paper',
+          env: wh.env,
+          symbol: parsed.symbol,
+          closeExistingPaper: true,
+          source: 'webhook',
+          strategyId: webhookId,
+          reason: orderReason,
+        });
+        tradeResult = { trade: resPaper.trade, message: `Closed paper position for ${parsed.symbol}.` };
+      } else {
+        const resLive = await executeLiveClosePosition({
+          ownerId,
+          user: webhookUser,
+          env: wh.env,
+          symbol: parsed.symbol,
+          source: 'webhook',
+          strategyId: webhookId,
+          reason: orderReason,
+          clientOrderIdOverride: deterministicCid,
+        });
+        if (!resLive.closed) {
+          await recordWebhookLog(ownerId, {
+            webhookId, webhookName: wh.name, status: 'ignored', action: 'close',
+            symbol: parsed.symbol, mode: wh.mode, env: wh.env, message: resLive.message,
+            payloadPreview: parsed.payloadPreview, sourceIp,
+          });
+          await whRef.update({ 'stats.received': FieldValue.increment(1), lastTriggeredAt: now, lastAction: resLive.message.slice(0, 120) }).catch(() => {});
+          return { statusCode: 200, body: { ok: true, status: 'ignored', message: resLive.message } };
+        }
+        tradeResult = resLive;
+      }
+    } else {
+      const exec = await executeTradeOrder({
+        ownerId,
+        user: webhookUser,
+        mode: wh.mode,
+        env: wh.env,
+        symbol: parsed.symbol,
+        side: parsed.intent,
+        orderType: 'market_order',
+        size: parsed.size,
+        leverage: parsed.leverage,
+        source: 'webhook',
+        strategyId: webhookId,
+        reason: orderReason,
+        clientOrderIdOverride: deterministicCid,
+      });
+      tradeResult = {
+        trade: exec.trade,
+        message: `Executed ${parsed.intent.toUpperCase()} ${parsed.size} ${parsed.symbol} (${wh.mode.toUpperCase()}).`,
+      };
+    }
+
+    const t = tradeResult.trade || {};
+    await recordWebhookLog(ownerId, {
+      webhookId, webhookName: wh.name, status: 'executed', action: parsed.intent,
+      symbol: parsed.symbol, mode: wh.mode, env: wh.env, size: t.size || parsed.size,
+      price: t.price || parsed.hintPrice || 0, exchangeOrderId: t.exchangeOrderId || '',
+      message: tradeResult.message, payloadPreview: parsed.payloadPreview, sourceIp,
+    });
+    await whRef.update({
+      'stats.received': FieldValue.increment(1),
+      'stats.executed': FieldValue.increment(1),
+      lastTriggeredAt: now,
+      lastAction: tradeResult.message.slice(0, 120),
+    }).catch(() => {});
+
+    return {
+      statusCode: 200,
+      body: { ok: true, status: 'executed', trade: { id: t.id, side: t.side, size: t.size, price: t.price, mode: t.mode, symbol: t.symbol, status: t.status }, message: tradeResult.message },
+    };
+  } catch (err) {
+    const status = err.statusCode >= 400 && err.statusCode < 500 ? 'rejected' : 'error';
+    const msg = err.message || 'Webhook order failed.';
+    await recordWebhookLog(ownerId, {
+      webhookId, webhookName: wh.name, status, action: parsed.intent,
+      symbol: parsed.symbol, mode: wh.mode, env: wh.env, size: parsed.size,
+      price: parsed.hintPrice || 0, message: msg, payloadPreview: parsed.payloadPreview, sourceIp,
+    });
+    await whRef.update({
+      'stats.received': FieldValue.increment(1),
+      ...(status === 'rejected' ? { 'stats.rejected': FieldValue.increment(1) } : { 'stats.errors': FieldValue.increment(1) }),
+      lastTriggeredAt: now,
+      lastAction: `${status.toUpperCase()}: ${msg}`.slice(0, 120),
+    }).catch(() => {});
+    return { statusCode: err.statusCode || 400, body: { ok: false, status, code: err.code || null, error: msg } };
+  }
+}
+
+app.post('/api/webhooks/:id/test', requireAuth, async (req, res) => {
+  try {
+    if (!checkRateLimit(`wh_test:${req.user.uid}`, 15, 60_000)) {
+      return res.status(429).json({ error: 'Rate limit exceeded.' });
+    }
+    const id = req.params.id;
+    if (!/^[a-zA-Z0-9_-]{8,64}$/.test(id)) {
+      return res.status(400).json({ error: 'Invalid webhook ID.' });
+    }
+    const snap = await adminDb.collection('webhooks').doc(id).get();
+    if (!snap.exists || snap.data().ownerId !== req.user.uid) {
+      return res.status(404).json({ error: 'Webhook not found.' });
+    }
+    const wh = snap.data();
+    const rawPayload = isPlainObject(req.body?.payload) ? req.body.payload : { action: req.body?.action || 'buy', symbol: req.body?.symbol || wh.defaultSymbol, comment: 'DeltaForge test signal' };
+    const parsed = parseWebhookPayload(rawPayload, wh, req);
+    // Live webhook test button ALWAYS runs dryRun to prevent accidental real-capital trades!
+    const forceDryRun = wh.mode === 'live' || req.body?.dryRun === true;
+    const outcome = await dispatchWebhookTrade({
+      webhookId: id,
+      wh,
+      parsed,
+      sourceIp: 'ui-test',
+      dryRun: forceDryRun,
+    });
+    res.status(outcome.statusCode).json(outcome.body);
+  } catch (err) {
+    return handleRouteError(res, err, 'webhooks/test');
+  }
+});
+
+// Public TradingView / Pine Script alert webhook receiver (authenticated via per-webhook secret token)
+app.post(
+  '/api/webhooks/tradingview/:webhookId',
+  express.text({ type: ['text/plain', 'text/*'], limit: '32kb' }),
+  async (req, res) => {
+    try {
+      const ip = req.ip || 'unknown';
+      const webhookId = String(req.params.webhookId || '').trim();
+      if (!/^[a-zA-Z0-9_-]{8,64}$/.test(webhookId)) {
+        return res.status(404).json({ ok: false, error: 'Webhook not found.' });
+      }
+      if (!checkPublicRateLimit(`wh_ip:${ip}`, 60, 60_000) || !checkPublicRateLimit(`wh_id:${webhookId}`, 30, 60_000)) {
+        return res.status(429).json({ ok: false, error: 'Webhook rate limit exceeded.' });
+      }
+
+      const snap = await adminDb.collection('webhooks').doc(webhookId).get();
+      if (!snap.exists) {
+        return res.status(404).json({ ok: false, error: 'Webhook not found.' });
+      }
+      const wh = snap.data();
+      const parsed = parseWebhookPayload(req.body, wh, req);
+
+      if (!verifyWebhookSecret(parsed.providedSecret, wh.secretHash)) {
+        await recordWebhookLog(wh.ownerId, {
+          webhookId, webhookName: wh.name, status: 'rejected', action: parsed.rawAction,
+          symbol: parsed.symbol, mode: wh.mode, env: wh.env,
+          message: 'Invalid or missing webhook secret token.',
+          payloadPreview: parsed.payloadPreview, sourceIp: ip,
+        });
+        await adminDb.collection('webhooks').doc(webhookId).update({
+          'stats.received': FieldValue.increment(1),
+          'stats.rejected': FieldValue.increment(1),
+          lastTriggeredAt: new Date().toISOString(),
+          lastAction: 'Rejected: invalid secret token',
+        }).catch(() => {});
+        return res.status(401).json({ ok: false, error: 'Invalid or missing webhook secret token.' });
+      }
+
+      if (!wh.enabled) {
+        const msg = 'Webhook is currently paused.';
+        await recordWebhookLog(wh.ownerId, {
+          webhookId, webhookName: wh.name, status: 'ignored', action: parsed.rawAction,
+          symbol: parsed.symbol, mode: wh.mode, env: wh.env, message: msg,
+          payloadPreview: parsed.payloadPreview, sourceIp: ip,
+        });
+        return res.status(200).json({ ok: true, status: 'ignored', message: msg });
+      }
+
+      const outcome = await dispatchWebhookTrade({ webhookId, wh, parsed, sourceIp: ip, dryRun: false });
+      return res.status(outcome.statusCode).json(outcome.body);
+    } catch (err) {
+      return safeServerError(res, err, 'webhooks/tradingview');
+    }
+  }
+);
+
+// --- Outbound Delta Exchange Trading Bot Webhook Bridge ---
+
+function sanitizeDeltaWebhookForClient(docId, data) {
+  return {
+    id: docId,
+    name: data.name || 'Delta Trading Bot Webhook',
+    enabled: Boolean(data.enabled),
+    mode: data.mode === 'live' ? 'live' : 'paper',
+    env: data.env || 'india_prod',
+    maskedUrl: data.maskedUrl || 'https://*.delta.exchange/…',
+    messageTemplate: data.messageTemplate || getDefaultDeltaTemplate(),
+    strategyIdHint: data.strategyIdHint || '',
+    symbolFormat: data.symbolFormat || 'BTCUSD',
+    stats: data.stats || { sent: 0, succeeded: 0, failed: 0, dryRuns: 0 },
+    lastSentAt: data.lastSentAt || null,
+    lastResult: data.lastResult || '',
+    createdAt: data.createdAt || '',
+    updatedAt: data.updatedAt || '',
+  };
+}
+
+function parseSymbolFormat(raw) {
+  return ['BTCUSD', 'SYMBOL.P', 'DELTAIN:SYMBOL.P'].includes(raw) ? raw : 'BTCUSD';
+}
+
+app.get('/api/delta-webhooks', requireAuth, async (req, res) => {
+  try {
+    if (!checkRateLimit(`dw_list:${req.user.uid}`, 60, 60_000)) {
+      return res.status(429).json({ error: 'Rate limit exceeded.' });
+    }
+    const snap = await adminDb
+      .collection('deltaWebhooks')
+      .where('ownerId', '==', req.user.uid)
+      .limit(MAX_DELTA_WEBHOOKS_PER_USER + 5)
+      .get();
+    const deltaWebhooks = snap.docs
+      .map((d) => sanitizeDeltaWebhookForClient(d.id, d.data()))
+      .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+    res.json({ deltaWebhooks, defaultTemplate: getDefaultDeltaTemplate() });
+  } catch (err) {
+    return safeServerError(res, err, 'delta-webhooks/list');
+  }
+});
+
+app.post('/api/delta-webhooks/preview', requireAuth, (req, res) => {
+  try {
+    if (!isPlainObject(req.body)) {
+      return res.status(400).json({ error: 'Request body must be a JSON object.' });
+    }
+    const template = validateDeltaTemplate(req.body.messageTemplate || '');
+    const symbolFormat = parseSymbolFormat(req.body.symbolFormat);
+    const symbol = parseStrictSymbol(req.body.symbol, 'BTCUSD') || 'BTCUSD';
+    const qty = parseBoundedNumber(req.body.qty, { label: 'Quantity', fallback: 1, min: 1, max: 100000, integer: true });
+    const action = req.body.action === 'sell' ? 'sell' : 'buy';
+    const env = parseStrictEnv(req.body.env, 'india_prod') || 'india_prod';
+    const rendered = renderDeltaWebhookPayload({
+      template,
+      action,
+      symbol,
+      symbolFormat,
+      qty,
+      price: 94250,
+      marketPosition: action === 'buy' ? 'long' : 'short',
+      timeframe: '15m',
+      comment: 'Pine Studio preview',
+      env,
+    });
+    res.json({ ok: true, renderedJson: JSON.stringify(rendered.payloadObj, null, 2), redacted: redactOutboundPayload(rendered.payloadObj) });
+  } catch (err) {
+    return handleRouteError(res, err, 'delta-webhooks/preview');
+  }
+});
+
+app.post('/api/delta-webhooks', requireAuth, async (req, res) => {
+  try {
+    if (!checkRateLimit(`dw_create:${req.user.uid}`, 12, 60_000)) {
+      return res.status(429).json({ error: 'Rate limit exceeded.' });
+    }
+    if (!isPlainObject(req.body)) {
+      return res.status(400).json({ error: 'Request body must be a JSON object.' });
+    }
+    const {
+      name = 'My Delta Trading Bot',
+      webhookUrl = '',
+      messageTemplate = '',
+      mode = 'paper',
+      env = 'india_prod',
+      symbolFormat = 'BTCUSD',
+      confirmLive = false,
+    } = req.body;
+
+    if (typeof name !== 'string' || !name.trim()) {
+      return res.status(400).json({ error: 'Webhook name is required.' });
+    }
+    const cleanMode = mode === 'live' ? 'live' : mode === 'paper' ? 'paper' : null;
+    if (!cleanMode) {
+      return res.status(400).json({ error: 'Mode must be "paper" (dry-run) or "live".' });
+    }
+    if (cleanMode === 'live' && confirmLive !== true) {
+      return res.status(400).json({ error: 'Confirm live order forwarding before activating a live Delta Exchange webhook.' });
+    }
+    const cleanEnv = parseStrictEnv(env, 'india_prod');
+    if (!cleanEnv) {
+      return res.status(400).json({ error: 'Invalid environment.' });
+    }
+    let cleanUrl;
+    let cleanTemplate;
+    try {
+      cleanUrl = validateDeltaWebhookUrl(webhookUrl);
+      cleanTemplate = validateDeltaTemplate(messageTemplate);
+      // Verify the template renders cleanly for a sample buy order
+      renderDeltaWebhookPayload({ template: cleanTemplate, action: 'buy', symbol: 'BTCUSD', symbolFormat: parseSymbolFormat(symbolFormat), qty: 1, price: 95000, env: cleanEnv });
+    } catch (vErr) {
+      return res.status(400).json({ error: vErr.message });
+    }
+
+    const id = generateWebhookId();
+    const now = new Date().toISOString();
+    const docData = {
+      ownerId: req.user.uid,
+      name: name.trim().slice(0, 80),
+      enabled: true,
+      mode: cleanMode,
+      env: cleanEnv,
+      webhookUrl: cleanUrl,
+      maskedUrl: maskDeltaWebhookUrl(cleanUrl),
+      messageTemplate: cleanTemplate,
+      strategyIdHint: extractStrategyIdHint(cleanTemplate),
+      symbolFormat: parseSymbolFormat(symbolFormat),
+      stats: { sent: 0, succeeded: 0, failed: 0, dryRuns: 0 },
+      lastSentAt: null,
+      lastResult: cleanMode === 'live' ? 'Armed — live signals will POST to Delta Exchange' : 'Dry-run mode — logs signals without sending to Delta',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    await adminDb.runTransaction(async (tx) => {
+      const qSnap = await tx.get(adminDb.collection('deltaWebhooks').where('ownerId', '==', req.user.uid).limit(MAX_DELTA_WEBHOOKS_PER_USER + 1));
+      if (qSnap.size >= MAX_DELTA_WEBHOOKS_PER_USER) {
+        throw makeValidationError(`Delta webhook limit reached (${MAX_DELTA_WEBHOOKS_PER_USER}). Delete unused links first.`, 400);
+      }
+      tx.set(adminDb.collection('deltaWebhooks').doc(id), docData);
+    });
+
+    res.json({ ok: true, deltaWebhook: sanitizeDeltaWebhookForClient(id, docData) });
+  } catch (err) {
+    return handleRouteError(res, err, 'delta-webhooks/create');
+  }
+});
+
+app.patch('/api/delta-webhooks/:id', requireAuth, async (req, res) => {
+  try {
+    if (!checkRateLimit(`dw_upd:${req.user.uid}`, 30, 60_000)) {
+      return res.status(429).json({ error: 'Rate limit exceeded.' });
+    }
+    const id = req.params.id;
+    if (!/^[a-zA-Z0-9_-]{8,64}$/.test(id)) {
+      return res.status(400).json({ error: 'Invalid Delta webhook ID.' });
+    }
+    if (!isPlainObject(req.body)) {
+      return res.status(400).json({ error: 'Request body must be a JSON object.' });
+    }
+
+    const updates = { updatedAt: new Date().toISOString() };
+    if (req.body.name !== undefined) {
+      if (typeof req.body.name !== 'string' || !req.body.name.trim()) {
+        return res.status(400).json({ error: 'Name must be a non-empty string.' });
+      }
+      updates.name = req.body.name.trim().slice(0, 80);
+    }
+    if (req.body.enabled !== undefined) {
+      if (typeof req.body.enabled !== 'boolean') {
+        return res.status(400).json({ error: 'enabled must be a boolean.' });
+      }
+      updates.enabled = req.body.enabled;
+    }
+    if (req.body.mode !== undefined) {
+      if (req.body.mode !== 'paper' && req.body.mode !== 'live') {
+        return res.status(400).json({ error: 'mode must be "paper" or "live".' });
+      }
+      if (req.body.mode === 'live' && req.body.confirmLive !== true) {
+        return res.status(400).json({ error: 'Explicit live confirmation is required to send real orders to Delta Exchange.' });
+      }
+      updates.mode = req.body.mode;
+    }
+    if (req.body.env !== undefined) {
+      const cleanEnv = parseStrictEnv(req.body.env, null);
+      if (!cleanEnv) return res.status(400).json({ error: 'Invalid environment.' });
+      updates.env = cleanEnv;
+    }
+    if (req.body.symbolFormat !== undefined) {
+      updates.symbolFormat = parseSymbolFormat(req.body.symbolFormat);
+    }
+    if (req.body.webhookUrl !== undefined && String(req.body.webhookUrl).trim()) {
+      try {
+        const cleanUrl = validateDeltaWebhookUrl(req.body.webhookUrl);
+        updates.webhookUrl = cleanUrl;
+        updates.maskedUrl = maskDeltaWebhookUrl(cleanUrl);
+      } catch (vErr) {
+        return res.status(400).json({ error: vErr.message });
+      }
+    }
+    if (req.body.messageTemplate !== undefined) {
+      try {
+        const cleanTemplate = validateDeltaTemplate(req.body.messageTemplate);
+        updates.messageTemplate = cleanTemplate;
+        updates.strategyIdHint = extractStrategyIdHint(cleanTemplate);
+      } catch (vErr) {
+        return res.status(400).json({ error: vErr.message });
+      }
+    }
+
+    const ref = adminDb.collection('deltaWebhooks').doc(id);
+    const updated = await adminDb.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists || snap.data().ownerId !== req.user.uid) {
+        throw makeValidationError('Delta Exchange webhook not found.', 404);
+      }
+      tx.update(ref, updates);
+      return { ...snap.data(), ...updates };
+    });
+
+    res.json({ ok: true, deltaWebhook: sanitizeDeltaWebhookForClient(id, updated) });
+  } catch (err) {
+    return handleRouteError(res, err, 'delta-webhooks/update');
+  }
+});
+
+app.delete('/api/delta-webhooks/:id', requireAuth, async (req, res) => {
+  try {
+    if (!checkRateLimit(`dw_del:${req.user.uid}`, 20, 60_000)) {
+      return res.status(429).json({ error: 'Rate limit exceeded.' });
+    }
+    const id = req.params.id;
+    if (!/^[a-zA-Z0-9_-]{8,64}$/.test(id)) {
+      return res.status(400).json({ error: 'Invalid Delta webhook ID.' });
+    }
+    const ref = adminDb.collection('deltaWebhooks').doc(id);
+    const linkedQuery = adminDb
+      .collection('strategies')
+      .where('ownerId', '==', req.user.uid)
+      .where('deltaWebhookId', '==', id)
+      .limit(25);
+    const pausedBots = await adminDb.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists || snap.data().ownerId !== req.user.uid) {
+        throw makeValidationError('Delta Exchange webhook not found.', 404);
+      }
+      const linked = await tx.get(linkedQuery);
+      const now = new Date().toISOString();
+      for (const bDoc of linked.docs) {
+        tx.update(bDoc.ref, { status: 'paused', lastSignal: 'Paused: linked Delta Exchange webhook deleted', updatedAt: now });
+      }
+      tx.delete(ref);
+      return linked.size;
+    });
+    res.json({ ok: true, pausedBots });
+  } catch (err) {
+    return handleRouteError(res, err, 'delta-webhooks/delete');
+  }
+});
+
+async function dispatchDeltaBotWebhook({
+  ownerId,
+  deltaWebhookId,
+  action, // 'buy' | 'sell'
+  symbol,
+  qty,
+  price = 0,
+  marketPosition = 'flat',
+  timeframe = '15m',
+  comment = '',
+  forceDryRun = false,
+  sourceLabel = 'bot',
+}) {
+  const dwRef = adminDb.collection('deltaWebhooks').doc(deltaWebhookId);
+  const dwSnap = await dwRef.get();
+  if (!dwSnap.exists || dwSnap.data().ownerId !== ownerId) {
+    throw makeValidationError('Linked Delta Exchange webhook link is missing or unauthorized.', 404);
+  }
+  const dw = dwSnap.data();
+  if (!dw.enabled && !forceDryRun) {
+    throw makeValidationError(`Delta Exchange webhook "${dw.name}" is paused.`, 400);
+  }
+  const isDryRun = forceDryRun || dw.mode !== 'live';
+
+  const ctrl = await getControlState(ownerId);
+  if (!isDryRun && ctrl.killSwitchActive) {
+    throw makeValidationError('Emergency Kill Switch is engaged — outbound webhook blocked.', 400, 'KILL_SWITCH_ACTIVE');
+  }
+
+  const rendered = renderDeltaWebhookPayload({
+    template: dw.messageTemplate,
+    action,
+    symbol,
+    symbolFormat: dw.symbolFormat || 'BTCUSD',
+    qty,
+    price,
+    marketPosition,
+    timeframe,
+    comment,
+    env: dw.env || 'india_prod',
+  });
+  const redactedPreview = redactOutboundPayload(rendered.payloadObj);
+  const now = new Date().toISOString();
+
+  if (isDryRun) {
+    const msg = `[Dry-Run] Would POST ${action.toUpperCase()} ${qty} ${symbol} to ${dw.maskedUrl}`;
+    await recordWebhookLog(ownerId, {
+      webhookId: deltaWebhookId,
+      webhookName: dw.name,
+      direction: 'outbound',
+      status: 'ignored',
+      action: `dryrun_${action}`,
+      symbol,
+      mode: dw.mode,
+      env: dw.env,
+      size: qty,
+      price,
+      message: msg,
+      payloadPreview: redactedPreview,
+      sourceIp: sourceLabel,
+    });
+    await dwRef.update({
+      'stats.dryRuns': FieldValue.increment(1),
+      lastSentAt: now,
+      lastResult: msg.slice(0, 160),
+    }).catch(() => {});
+    return {
+      ok: true,
+      dryRun: true,
+      message: msg,
+      renderedPayload: rendered.payloadObj,
+    };
+  }
+
+  // Re-check Kill Switch & enabled immediately prior to HTTPS POST
+  const [freshCtrl, freshDwSnap] = await Promise.all([getControlState(ownerId), dwRef.get()]);
+  if (freshCtrl.killSwitchActive) {
+    throw makeValidationError('Emergency Kill Switch engaged before webhook send.', 400, 'KILL_SWITCH_ACTIVE');
+  }
+  if (!freshDwSnap.exists || !freshDwSnap.data().enabled || freshDwSnap.data().mode !== 'live') {
+    throw makeValidationError('Delta Exchange webhook paused or switched to dry-run before send.', 409);
+  }
+
+  try {
+    const httpRes = await sendDeltaWebhookSignal({ url: freshDwSnap.data().webhookUrl, jsonString: rendered.jsonString });
+    const status = httpRes.ok ? 'executed' : 'error';
+    const msg = httpRes.ok
+      ? `Sent ${action.toUpperCase()} ${qty} ${symbol} → Delta HTTP ${httpRes.status} (${httpRes.latencyMs}ms)`
+      : `Delta returned HTTP ${httpRes.status}: ${httpRes.responseSnippet || 'rejected'}`;
+    await recordWebhookLog(ownerId, {
+      webhookId: deltaWebhookId,
+      webhookName: dw.name,
+      direction: 'outbound',
+      status,
+      action,
+      symbol,
+      mode: 'live',
+      env: dw.env,
+      size: qty,
+      price,
+      httpStatus: httpRes.status,
+      latencyMs: httpRes.latencyMs,
+      message: msg,
+      payloadPreview: redactedPreview,
+      sourceIp: sourceLabel,
+    });
+    await dwRef.update({
+      'stats.sent': FieldValue.increment(1),
+      ...(httpRes.ok ? { 'stats.succeeded': FieldValue.increment(1) } : { 'stats.failed': FieldValue.increment(1) }),
+      lastSentAt: now,
+      lastResult: msg.slice(0, 160),
+    }).catch(() => {});
+
+    if (!httpRes.ok) {
+      throw makeValidationError(msg, 502);
+    }
+    return {
+      ok: true,
+      dryRun: false,
+      httpStatus: httpRes.status,
+      latencyMs: httpRes.latencyMs,
+      responseSnippet: httpRes.responseSnippet,
+      message: msg,
+      renderedPayload: rendered.payloadObj,
+    };
+  } catch (err) {
+    if (err.statusCode === 502) throw err;
+    const msg = err.message || 'Outbound Delta webhook failed.';
+    await recordWebhookLog(ownerId, {
+      webhookId: deltaWebhookId,
+      webhookName: dw.name,
+      direction: 'outbound',
+      status: 'error',
+      action,
+      symbol,
+      mode: 'live',
+      env: dw.env,
+      size: qty,
+      price,
+      message: msg,
+      payloadPreview: redactedPreview,
+      sourceIp: sourceLabel,
+    });
+    await dwRef.update({
+      'stats.sent': FieldValue.increment(1),
+      'stats.failed': FieldValue.increment(1),
+      lastSentAt: now,
+      lastResult: msg.slice(0, 160),
+    }).catch(() => {});
+    throw makeValidationError(msg, 502);
+  }
+}
+
+app.post('/api/delta-webhooks/:id/test', requireAuth, async (req, res) => {
+  try {
+    if (!checkRateLimit(`dw_test:${req.user.uid}`, 10, 60_000)) {
+      return res.status(429).json({ error: 'Rate limit exceeded.' });
+    }
+    const id = req.params.id;
+    if (!/^[a-zA-Z0-9_-]{8,64}$/.test(id)) {
+      return res.status(400).json({ error: 'Invalid Delta webhook ID.' });
+    }
+    const action = req.body?.action === 'sell' ? 'sell' : 'buy';
+    const symbol = parseStrictSymbol(req.body?.symbol, 'BTCUSD') || 'BTCUSD';
+    const qty = parseBoundedNumber(req.body?.qty, { label: 'Quantity', fallback: 1, min: 1, max: 100000, integer: true });
+    const sendReal = req.body?.sendReal === true;
+    const result = await dispatchDeltaBotWebhook({
+      ownerId: req.user.uid,
+      deltaWebhookId: id,
+      action,
+      symbol,
+      qty,
+      price: Number(req.body?.price) || 0,
+      marketPosition: action === 'buy' ? 'long' : 'short',
+      comment: 'DeltaForge test signal',
+      forceDryRun: !sendReal,
+      sourceLabel: sendReal ? 'ui-live-test' : 'ui-dry-run',
+    });
+    res.json(result);
+  } catch (err) {
+    return handleRouteError(res, err, 'delta-webhooks/test');
   }
 });
 
@@ -3128,6 +4379,7 @@ async function evaluateRunningStrategies() {
           customRunsByOwner.set(bot.ownerId, used + 1);
           evaluation = await runCustomStrategyCode({
             code: csData.code,
+            language: csData.language || 'javascript',
             candles: closedCandles,
             params: { ...(csData.params || {}), ...(bot.params || {}) },
             timeoutMs: 1200,
@@ -3178,6 +4430,7 @@ async function evaluateRunningStrategies() {
             fresh.strategyType !== bot.strategyType ||
             (fresh.customStrategyId || '') !== (bot.customStrategyId || '') ||
             fresh.mode !== bot.mode ||
+            (fresh.deltaWebhookId || '') !== (bot.deltaWebhookId || '') ||
             fresh.env !== bot.env ||
             fresh.symbol !== bot.symbol ||
             fresh.direction !== bot.direction ||
@@ -3218,6 +4471,109 @@ async function evaluateRunningStrategies() {
         }
 
         const deterministicCid = `df_${crypto.createHash('sha256').update(`${bot.id}:${latestBar.time}`).digest('hex').slice(0, 24)}`;
+        if (freshBot.mode === 'webhook') {
+          if (!freshBot.deltaWebhookId || !/^[a-zA-Z0-9_-]{8,64}$/.test(freshBot.deltaWebhookId)) {
+            throw new Error('Missing or invalid linked Delta Exchange webhook ID.');
+          }
+          const dwSnapCheck = await adminDb.collection('deltaWebhooks').doc(freshBot.deltaWebhookId).get();
+          const dwCheck = dwSnapCheck.exists ? dwSnapCheck.data() : null;
+          if (!dwCheck || dwCheck.ownerId !== bot.ownerId) {
+            throw new Error('Linked Delta Exchange webhook missing or unauthorized.');
+          }
+          if (dwCheck.mode === 'live' && candlePack.source !== 'delta_live') {
+            await safeBotUpdate(doc.ref, {
+              lastEvaluatedAt: now,
+              lastSignal: 'Paused webhook send: live Delta candle feed unavailable (fail closed)',
+            }, { requireRunning: true });
+            continue;
+          }
+          // Determine side + market position for Delta Exchange Trading Bot webhook
+          let whAction;
+          let nextBotSide = freshBot.lastBotSide || '';
+          let marketPos = 'flat';
+          if (signal === 'close') {
+            if (freshBot.lastBotSide === 'long') {
+              whAction = 'sell';
+              nextBotSide = '';
+              marketPos = 'flat';
+            } else if (freshBot.lastBotSide === 'short') {
+              whAction = 'buy';
+              nextBotSide = '';
+              marketPos = 'flat';
+            } else {
+              await safeBotUpdate(doc.ref, {
+                lastEvaluatedAt: now,
+                lastSignalBarTime: latestBar.time,
+                lastSignal: `Skipped CLOSE @ ${latestBar.close} (no tracked open webhook position)`,
+              });
+              continue;
+            }
+          } else {
+            whAction = signal === 'long' ? 'buy' : 'sell';
+            nextBotSide = signal === 'long' ? 'long' : 'short';
+            marketPos = nextBotSide;
+          }
+          const whOut = await dispatchDeltaBotWebhook({
+            ownerId: bot.ownerId,
+            deltaWebhookId: freshBot.deltaWebhookId,
+            action: whAction,
+            symbol: freshBot.symbol,
+            qty: freshBot.orderSize,
+            price: latestBar.close,
+            marketPosition: marketPos,
+            timeframe: freshBot.timeframe,
+            comment: `[${freshBot.name || bot.name}] ${reason}`,
+            sourceLabel: `bot:${bot.id.slice(0, 12)}`,
+          });
+          await safeBotUpdate(doc.ref, {
+            lastEvaluatedAt: now,
+            lastSignalBarTime: latestBar.time,
+            lastBotSide: nextBotSide,
+            lastSignal: `${whOut.dryRun ? 'Dry-Run' : 'Webhook'} ${signal.toUpperCase()} @ ${latestBar.close} — ${reason}`.slice(0, 240),
+            'stats.signals': FieldValue.increment(1),
+            'stats.trades': FieldValue.increment(1),
+            updatedAt: now,
+          });
+          continue;
+        }
+        if (signal === 'close') {
+          if (freshBot.mode === 'paper') {
+            try {
+              await executeTradeOrder({
+                ownerId: bot.ownerId,
+                user: botUser,
+                mode: 'paper',
+                env: freshBot.env,
+                symbol: freshBot.symbol,
+                closeExistingPaper: true,
+                source: 'bot',
+                strategyId: bot.id,
+                reason: `[${freshBot.name || bot.name}] ${reason}`,
+              });
+            } catch (closeErr) {
+              if (closeErr.statusCode !== 404) throw closeErr;
+            }
+          } else {
+            await executeLiveClosePosition({
+              ownerId: bot.ownerId,
+              user: botUser,
+              env: freshBot.env,
+              symbol: freshBot.symbol,
+              source: 'bot',
+              strategyId: bot.id,
+              reason: `[${freshBot.name || bot.name}] ${reason}`,
+              clientOrderIdOverride: deterministicCid,
+            });
+          }
+          await safeBotUpdate(doc.ref, {
+            lastEvaluatedAt: now,
+            lastSignalBarTime: latestBar.time,
+            lastSignal: `Exit signal CLOSE @ ${latestBar.close} — ${reason}`.slice(0, 240),
+            'stats.signals': FieldValue.increment(1),
+            updatedAt: now,
+          });
+          continue;
+        }
         const side = signal === 'long' ? 'buy' : 'sell';
         await executeTradeOrder({
           ownerId: bot.ownerId,

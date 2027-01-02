@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "start": "node server.js",
-    "check": "node --check server.js && node --check lib/deltaClient.js && node --check lib/indicators.js && node --check lib/strategies.js && node --check lib/backtester.js && node --check lib/riskEngine.js && node --check lib/cryptoVault.js && node --check lib/paperBroker.js && node --check lib/marketFallback.js && node --check lib/customStrategyRunner.js && node --check lib/qjsWorker.js"
+    "check": "node --check server.js && node --check lib/deltaClient.js && node --check lib/indicators.js && node --check lib/strategies.js && node --check lib/backtester.js && node --check lib/riskEngine.js && node --check lib/cryptoVault.js && node --check lib/paperBroker.js && node --check lib/marketFallback.js && node --check lib/customStrategyRunner.js && node --check lib/qjsWorker.js && node --check lib/pineScript.js && node --check lib/webhooks.js && node --check lib/deltaWebhookBridge.js"
   },
   "dependencies": {
     "express": "^4.21.2",

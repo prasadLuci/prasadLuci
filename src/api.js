@@ -10,12 +10,12 @@ export class ApiError extends Error {
   }
 }
 
-export async function apiRequest(url, { method = 'GET', body, requireAuth = false } = {}) {
+export async function apiRequest(url, { method = 'GET', body, requireAuth = false, _retried = false } = {}) {
   const headers = { Accept: 'application/json' };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
 
   if (auth.currentUser) {
-    const token = await auth.currentUser.getIdToken();
+    const token = await auth.currentUser.getIdToken(_retried);
     headers.Authorization = `Bearer ${token}`;
   } else if (requireAuth) {
     throw new ApiError('Sign in with Google to continue.', 401, { code: 'AUTH_REQUIRED' });
@@ -26,6 +26,10 @@ export async function apiRequest(url, { method = 'GET', body, requireAuth = fals
     headers,
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
+
+  if (res.status === 401 && !_retried && auth.currentUser) {
+    return apiRequest(url, { method, body, requireAuth, _retried: true });
+  }
 
   let data = {};
   try {

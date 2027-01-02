@@ -1,15 +1,18 @@
 rules_version = '2';
 
 // Assumed Data Model:
-// - /strategies/{strategyId}: Automated trading bots owned by ownerId (string <= 128), written strictly by backend Admin SDK.
-// - /customStrategies/{strategyId}: User-authored custom JS strategies owned by ownerId (string <= 128), written strictly by backend Admin SDK.
+// - /strategies/{strategyId}: Automated trading bots (optional deltaWebhookId string <= 128, lastBotSide string <= 10) owned by ownerId (string <= 128), written strictly by backend Admin SDK.
+// - /customStrategies/{strategyId}: User-authored custom strategies (optional language string <= 20, e.g., Pine Script v5 or custom JS) owned by ownerId (string <= 128), written strictly by backend Admin SDK.
 // - /backtests/{backtestId}: Saved historical simulation results owned by ownerId (string <= 128), written strictly by backend Admin SDK.
 // - /trades/{tradeId}: Executed paper and live trade ledger owned by ownerId (string <= 128), written strictly by backend Admin SDK.
 // - /paperAccounts/{accountId}: Simulated margin ledger keyed by ownerId (string <= 128), written strictly by backend Admin SDK.
 // - /riskEvents/{eventId}: Pre-trade risk audit trail owned by ownerId (string <= 128), written strictly by backend Admin SDK.
 // - /apiKeyConfigs/{configId}: AES-256-GCM encrypted Delta Exchange API credentials (server Admin SDK only).
 // - /controlStates/{stateId}: Emergency kill switch, live-arm state, and risk limits (server Admin SDK only).
-// Note: Every Admin SDK write to the 6 client-readable collections must include a string ownerId matching the owning Firebase Auth UID so isDocOwner() list rules remain trap-free.
+// - /webhooks/{webhookId}: Server-only TradingView webhook configurations and SHA-256 secret hashes (server Admin SDK only).
+// - /deltaWebhooks/{webhookId}: Server-only outbound Delta Exchange Trading Bot webhook destinations containing private webhook URLs and JSON templates with strategy_id (server Admin SDK only).
+// - /webhookLogs/{logId}: Server-recorded redacted inbound and outbound webhook delivery audit logs (optional direction string <= 16, httpStatus number, latencyMs number) owned by ownerId (string <= 128), written strictly by backend Admin SDK.
+// Note: Every Admin SDK write to the 7 client-readable collections must include a string ownerId matching the owning Firebase Auth UID so isDocOwner() list rules remain trap-free.
 //
 // Access Matrix:
 // - /strategies/{strategyId}: get = existing owner; list = owner with query limit 1..100; create/update/delete = server only (false).
@@ -20,6 +23,9 @@ rules_version = '2';
 // - /riskEvents/{eventId}: get = existing owner; list = owner with query limit 1..100; create/update/delete = server only (false).
 // - /apiKeyConfigs/{configId}: read/write = denied for all clients (server Admin SDK only).
 // - /controlStates/{stateId}: read/write = denied for all clients (server Admin SDK only).
+// - /webhooks/{webhookId}: read/write = denied for all clients (server Admin SDK only).
+// - /deltaWebhooks/{webhookId}: read/write = denied for all clients (server Admin SDK only).
+// - /webhookLogs/{logId}: get = existing owner; list = owner with query limit 1..100; create/update/delete = server only (false).
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -81,6 +87,20 @@ service cloud.firestore {
 
     match /controlStates/{stateId} {
       allow read, write: if false;
+    }
+
+    match /webhooks/{webhookId} {
+      allow read, write: if false;
+    }
+
+    match /deltaWebhooks/{webhookId} {
+      allow read, write: if false;
+    }
+
+    match /webhookLogs/{logId} {
+      allow get: if isExistingDocOwner();
+      allow list: if isBoundedList();
+      allow create, update, delete: if false;
     }
 
     match /{document=**} {

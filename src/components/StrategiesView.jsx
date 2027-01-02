@@ -4,6 +4,7 @@ import { apiRequest } from '../api.js';
 export function StrategiesView({
   strategyCatalog,
   customStrategies = [],
+  deltaWebhooks = [],
   tickers,
   env,
   strategies,
@@ -11,6 +12,7 @@ export function StrategiesView({
   user,
   ensureSignedIn,
   refreshData,
+  onOpenWebhooks,
   notify,
   prefill,
   clearPrefill,
@@ -21,6 +23,7 @@ export function StrategiesView({
   const [symbol, setSymbol] = useState('BTCUSD');
   const [timeframe, setTimeframe] = useState('15m');
   const [mode, setMode] = useState('paper');
+  const [deltaWebhookId, setDeltaWebhookId] = useState('');
   const [orderSize, setOrderSize] = useState(2);
   const [leverage, setLeverage] = useState(5);
   const [direction, setDirection] = useState('both');
@@ -45,12 +48,19 @@ export function StrategiesView({
     if (prevUid !== null && prevUid !== nextUid) {
       reqEpochRef.current += 1;
       setCustomStrategyId('');
+      setDeltaWebhookId('');
       setSelectedType((prev) => (prev === 'custom_code' ? (strategyCatalog[0]?.id || 'ema_cross') : prev));
       setName('');
       setParams({});
       setCreating(false);
     }
   }, [user?.uid, strategyCatalog]);
+
+  useEffect(() => {
+    if (!deltaWebhookId && deltaWebhooks[0]?.id) {
+      setDeltaWebhookId(deltaWebhooks[0].id);
+    }
+  }, [deltaWebhooks, deltaWebhookId]);
 
   useEffect(() => {
     setRiskForm({ ...DEFAULT_RISK_FORM, ...(controlState?.riskLimits || {}) });
@@ -78,6 +88,7 @@ export function StrategiesView({
       setSymbol(prefill.symbol || 'BTCUSD');
       setTimeframe(prefill.timeframe || '15m');
       setParams(prefill.params || {});
+      if (prefill.mode === 'webhook') setMode('webhook');
       setName(`${prefill.symbol || 'BTCUSD'} ${prefill.strategyName || prefill.strategyType}`);
       clearPrefill?.();
     }
@@ -93,6 +104,11 @@ export function StrategiesView({
         setCreating(false);
         return;
       }
+      if (mode === 'webhook' && !deltaWebhookId) {
+        setCreating(false);
+        notify('Add a Delta Exchange Trading Bot webhook link in the Webhooks tab first.', 'error');
+        return;
+      }
       await apiRequest('/api/strategies', {
         method: 'POST',
         requireAuth: true,
@@ -100,6 +116,7 @@ export function StrategiesView({
           name: name.trim() || `${symbol} ${activeMeta?.name}`,
           strategyType: selectedType,
           ...(selectedType === 'custom_code' ? { customStrategyId } : {}),
+          ...(mode === 'webhook' ? { deltaWebhookId } : {}),
           symbol,
           env,
           timeframe,
@@ -213,9 +230,11 @@ export function StrategiesView({
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%' }}>
                   <strong style={{ fontSize: 13 }}>{cs.name}</strong>
-                  <span className="tag running">Custom Code</span>
+                  <span className={`tag ${cs.language === 'pinescript' ? 'accent' : 'running'}`}>
+                    {cs.language === 'pinescript' ? 'Pine v5' : 'JS Code'}
+                  </span>
                 </div>
-                <span className="sec" style={{ fontSize: 11.5 }}>{cs.description || 'User-authored sandboxed JS strategy.'}</span>
+                <span className="sec" style={{ fontSize: 11.5 }}>{cs.description || (cs.language === 'pinescript' ? 'User-authored Pine Script v5 strategy.' : 'User-authored sandboxed JS strategy.')}</span>
                 <span className="muted mono" style={{ fontSize: 10.5 }}>Default TF: {cs.defaultTimeframe || '15m'}</span>
               </button>
             ))}
@@ -227,7 +246,9 @@ export function StrategiesView({
         <div className="panel">
           <div className="panel-head">
             <h3 className="panel-title">Deploy Bot — {activeMeta?.name}</h3>
-            <span className={mode === 'live' ? 'tag live-mode' : 'tag paper'}>{mode.toUpperCase()}</span>
+            <span className={mode === 'live' ? 'tag live-mode' : mode === 'webhook' ? 'tag accent' : 'tag paper'}>
+              {mode === 'webhook' ? 'DELTA WEBHOOK' : mode.toUpperCase()}
+            </span>
           </div>
           <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <div className="form-grid">
@@ -248,15 +269,37 @@ export function StrategiesView({
                 </select>
               </div>
               <div className="field">
-                <label htmlFor="bot-mode">Execution Mode</label>
+                <label htmlFor="bot-mode">Execution Channel</label>
                 <select id="bot-mode" className="select" value={mode} onChange={(e) => setMode(e.target.value)}>
-                  <option value="paper">Paper Simulation</option>
-                  <option value="live">Live Delta Exchange</option>
+                  <option value="paper">Paper Simulation ($25k Ledger)</option>
+                  <option value="webhook">Delta Exchange Webhook Bot (No API Key)</option>
+                  <option value="live">Live Delta Exchange (REST API Key)</option>
                 </select>
               </div>
+              {mode === 'webhook' && (
+                <div className="field" style={{ gridColumn: '1 / -1' }}>
+                  <label htmlFor="bot-dwh">Delta Exchange Trading Bot Webhook Link</label>
+                  {deltaWebhooks.length === 0 ? (
+                    <div className="banner info" style={{ fontSize: 11.5, padding: '6px 10px' }}>
+                      <span>Paste your Webhook URL from Delta Exchange first.</span>
+                      <button type="button" className="btn btn-sm btn-accent" onClick={() => onOpenWebhooks?.()}>
+                        Add Delta Webhook →
+                      </button>
+                    </div>
+                  ) : (
+                    <select id="bot-dwh" className="select" value={deltaWebhookId} onChange={(e) => setDeltaWebhookId(e.target.value)}>
+                      {deltaWebhooks.map((dw) => (
+                        <option key={dw.id} value={dw.id}>
+                          {dw.name} — {dw.mode === 'live' ? 'LIVE POST' : 'DRY-RUN'} ({dw.env})
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              )}
               <div className="field">
-                <label htmlFor="bot-size">Contracts / Order</label>
-                <input id="bot-size" type="number" min="1" className="input mono" value={orderSize} onChange={(e) => setOrderSize(e.target.value)} />
+                <label htmlFor="bot-size">Contracts / Order (Whole Lots)</label>
+                <input id="bot-size" type="number" min="1" step="1" className="input mono" value={orderSize} onChange={(e) => setOrderSize(e.target.value)} />
               </div>
               <div className="field">
                 <label htmlFor="bot-lev">Leverage</label>
@@ -368,7 +411,11 @@ export function StrategiesView({
                     <td><strong>{bot.name}</strong><div className="muted" style={{ fontSize: 10.5 }}>{bot.strategyType}</div></td>
                     <td className="mono">{bot.symbol}</td>
                     <td className="mono">{bot.timeframe}</td>
-                    <td><span className={bot.mode === 'live' ? 'tag live-mode' : 'tag paper'}>{bot.mode}</span></td>
+                    <td>
+                      <span className={bot.mode === 'live' ? 'tag live-mode' : bot.mode === 'webhook' ? 'tag accent' : 'tag paper'}>
+                        {bot.mode === 'webhook' ? 'delta webhook' : bot.mode}
+                      </span>
+                    </td>
                     <td className="mono">{bot.orderSize} / {bot.leverage}x</td>
                     <td><span className={`tag ${bot.status}`}>{bot.status}</span></td>
                     <td style={{ maxWidth: 320, whiteSpace: 'normal', fontSize: 11.5 }} className="sec">
